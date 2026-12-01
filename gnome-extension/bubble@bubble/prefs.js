@@ -3,6 +3,7 @@
 import Adw from 'gi://Adw';
 import Gtk from 'gi://Gtk';
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 
 import {
     ExtensionPreferences,
@@ -10,6 +11,25 @@ import {
 } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
 export default class BubblePreferences extends ExtensionPreferences {
+
+    _callDaemon(method, parameters) {
+        try {
+            Gio.DBus.session.call(
+                'com.bubble.Daemon',
+                '/com/bubble/Daemon',
+                'com.bubble.Daemon',
+                method,
+                parameters,
+                null,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                null,
+                null,
+            );
+        } catch (e) {
+            console.error(`[Bubble prefs] D-Bus ${method} failed: ${e}`);
+        }
+    }
 
     fillPreferencesWindow(window) {
         const settings = this.getSettings();
@@ -98,7 +118,88 @@ export default class BubblePreferences extends ExtensionPreferences {
         });
         daemonGroup.add(portRow);
 
+        // ── Avatars ───────────────────────────────────────────────────────
+        const avatarGroup = new Adw.PreferencesGroup({
+            title:       _('Avatars'),
+            description: _('Give yourself and Bubble a face. The model avatar is a 2x2 chibi grid: excited, dreaming, neutral, thoughtful.'),
+        });
+
+        const userAvatarRow = new Adw.ActionRow({
+            title:    _('Your avatar'),
+            subtitle: settings.get_string('user-avatar-path') || _('No image selected'),
+        });
+
+        const pickUserBtn = new Gtk.Button({
+            label:       _('Choose image'),
+            valign:      Gtk.Align.CENTER,
+            css_classes: ['flat'],
+        });
+        pickUserBtn.connect('clicked', () => {
+            const dialog = new Gtk.FileDialog({ title: _('Choose your avatar') });
+            const filter = new Gtk.FileFilter();
+            filter.set_name(_('Images'));
+            filter.add_mime_type('image/png');
+            filter.add_mime_type('image/jpeg');
+            filter.add_mime_type('image/webp');
+            filter.add_mime_type('image/gif');
+            const filters = Gio.ListStore.new(Gtk.FileFilter.$gtype);
+            filters.append(filter);
+            dialog.set_filters(filters);
+            dialog.open(window, null, (_d, res) => {
+                try {
+                    const file = dialog.open_finish(res);
+                    const path = file?.get_path();
+                    if (!path) return;
+                    settings.set_string('user-avatar-path', path);
+                    userAvatarRow.subtitle = path;
+                    this._callDaemon('SetUserAvatar', new GLib.Variant('(s)', [path]));
+                } catch (_e) {
+                    // User cancelled or dialog failed.
+                }
+            });
+        });
+
+        const clearUserBtn = new Gtk.Button({
+            label:       _('Clear'),
+            valign:      Gtk.Align.CENTER,
+            css_classes: ['flat'],
+        });
+        clearUserBtn.connect('clicked', () => {
+            settings.set_string('user-avatar-path', '');
+            userAvatarRow.subtitle = _('No image selected');
+            this._callDaemon('ClearUserAvatar', null);
+        });
+
+        userAvatarRow.add_suffix(pickUserBtn);
+        userAvatarRow.add_suffix(clearUserBtn);
+        avatarGroup.add(userAvatarRow);
+
+        const modelAvatarRow = new Adw.ActionRow({
+            title:    _('Bubble avatar'),
+            subtitle: _('Created by the model when it asks, or on demand here.'),
+        });
+        const createModelBtn = new Gtk.Button({
+            label:       _('Create'),
+            valign:      Gtk.Align.CENTER,
+            css_classes: ['flat'],
+        });
+        createModelBtn.connect('clicked', () => {
+            this._callDaemon('CreateModelAvatar', new GLib.Variant('(s)', ['']));
+        });
+        const clearModelBtn = new Gtk.Button({
+            label:       _('Clear'),
+            valign:      Gtk.Align.CENTER,
+            css_classes: ['flat'],
+        });
+        clearModelBtn.connect('clicked', () => {
+            this._callDaemon('ClearModelAvatar', null);
+        });
+        modelAvatarRow.add_suffix(createModelBtn);
+        modelAvatarRow.add_suffix(clearModelBtn);
+        avatarGroup.add(modelAvatarRow);
+
         page.add(kbGroup);
+        page.add(avatarGroup);
         page.add(daemonGroup);
         window.add(page);
     }

@@ -53,6 +53,18 @@ const DBUS_IFACE = `<node>
             <arg type='b' name='approved' direction='in'/>
         </method>
         <method name='ClearSelfPromptProposal'/>
+    <method name='GetAvatars'>
+      <arg type='s' name='avatars_json' direction='out'/>
+    </method>
+    <method name='SetUserAvatar'>
+      <arg type='s' name='path' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='ClearUserAvatar'/>
+    <method name='CreateModelAvatar'>
+      <arg type='s' name='description' direction='in'/>
+    </method>
+    <method name='ClearModelAvatar'/>
     <method name='SetNudgeConfig'>
       <arg type='b' name='enabled'      direction='in'/>
       <arg type='i' name='idle_minutes' direction='in'/>
@@ -99,6 +111,10 @@ const DBUS_IFACE = `<node>
         <signal name='SelfPromptProposalChanged'>
             <arg type='b' name='has_pending'/>
             <arg type='b' name='approved'/>
+        </signal>
+        <signal name='AvatarChanged'>
+            <arg type='s' name='kind'/>
+            <arg type='s' name='path'/>
         </signal>
         <signal name='SidecarSummaryChanged'>
             <arg type='s' name='summary' direction='in'/>
@@ -162,6 +178,13 @@ export default class BubbleExtension extends Extension {
         this._thinkToggle     = null;
         this._statusLabel     = null;
         this._statusState     = 'hanging-out';
+        this._statusPill      = null;
+        this._modelAvatar     = null;
+        this._modelAvatarPath = '';
+        this._modelAvatarMood = 'neutral';
+        this._userAvatar      = null;
+        this._userAvatarPath  = '';
+        this._avatarStatusPeek = false;
         this._proposalLabel   = null;
         this._proposalAgreeBtn = null;
         this._proposalRejectBtn = null;
@@ -171,8 +194,14 @@ export default class BubbleExtension extends Extension {
         this._sidecarWatchdogId = 0;
         this._historyRestored = false;
         this._statusDot = null;
+        this._statusPill = null;
         this._thinkingPulseId = 0;
         this._thinkingPulseOn = false;
+        this._modelAvatar = null;
+        this._modelAvatarPath = '';
+        this._modelAvatarMood = 'neutral';
+        this._userAvatarPath = '';
+        this._avatarStatusPeek = false;
 
         this._buildUI();
         this._connectDaemon();
@@ -192,6 +221,9 @@ export default class BubbleExtension extends Extension {
             this._window = null;
         }
         this._statusDot = null;
+        this._statusPill = null;
+        this._modelAvatar = null;
+        this._userAvatar = null;
 
         // D-Bus
         for (const id of this._proxySigs)
@@ -270,6 +302,7 @@ export default class BubbleExtension extends Extension {
                 this._pushSystemPrompt(false);
                 this._pushNudgeConfig();
                 this._refreshProposalState();
+                this._refreshAvatars();
                 if (!this._historyRestored) {
                     this._restoreHistory();
                 }
@@ -413,8 +446,9 @@ export default class BubbleExtension extends Extension {
         this._stopThinkingPulse();
         // Format the completed answer with markdown → Pango
         // while we still hold a reference to the label.
+        let finalText = '';
         if (this._streamLabel) {
-            const finalText = this._streamLabel.get_text().trim();
+            finalText = this._streamLabel.get_text().trim();
             if (!finalText) {
                 // Command-only replies can resolve to empty text.
                 // Remove the placeholder assistant bubble entirely.
@@ -432,6 +466,9 @@ export default class BubbleExtension extends Extension {
         }
         this._resetStreamingState();
         this._setInputEnabled(true);
+        const textMood = this._moodFromText(finalText);
+        this._setModelAvatarMood(textMood || this._moodForState('hanging-out', 'idle'));
+        this._syncAvatarDisplay();
     }
 
     _handleDaemonSignal(signalName, unpacked) {
@@ -500,6 +537,13 @@ export default class BubbleExtension extends Extension {
             return;
         }
 
+        if (signalName === 'AvatarChanged') {
+            const kind = unpacked[0];
+            const path = unpacked[1] ?? '';
+            this._applyAvatarChange(kind, path);
+            return;
+        }
+
         if (signalName === 'StreamEdit') {
             const cleanText = unpacked[1];
             if (!this._isActiveStreamToken(token)) return;
@@ -552,7 +596,7 @@ export default class BubbleExtension extends Extension {
             x_expand:    true,
         });
 
-        const statusPill = _boxLayout({
+        this._statusPill = _boxLayout({
             style_class: 'bubble-status',
             vertical:    false,
             x_align:     Clutter.ActorAlign.END,
@@ -570,8 +614,21 @@ export default class BubbleExtension extends Extension {
             text:        'Hanging out',
         });
 
-        statusPill.add_child(statusDot);
-        statusPill.add_child(this._statusLabel);
+        this._statusPill.add_child(statusDot);
+        this._statusPill.add_child(this._statusLabel);
+
+        // Model avatar: shown instead of the status pill when the occupant has
+        // created one. It's a 512x512 2x2 grid; we crop to one quadrant via
+        // background-size/position. Click falls back to showing status text.
+        this._modelAvatar = new St.Button({
+            style_class: 'bubble-model-avatar',
+            reactive:    true,
+            can_focus:   false,
+            visible:     false,
+            y_align:     Clutter.ActorAlign.CENTER,
+        });
+        this._modelAvatar.set_size(40, 40);
+        this._modelAvatar.connect('clicked', () => this._toggleAvatarStatusPeek());
 
         const proposalPill = _boxLayout({
             style_class: 'bubble-proposal',
@@ -636,7 +693,8 @@ export default class BubbleExtension extends Extension {
         closeBtn.connect('clicked', () => this._hideBubble());
 
         header.add_child(title);
-        header.add_child(statusPill);
+        header.add_child(this._modelAvatar);
+        header.add_child(this._statusPill);
         header.add_child(proposalPill);
         header.add_child(this._proposalAgreeBtn);
         header.add_child(this._proposalRejectBtn);
@@ -666,6 +724,13 @@ export default class BubbleExtension extends Extension {
             vertical:    false,
         });
 
+        this._userAvatar = new St.Widget({
+            style_class: 'bubble-user-avatar',
+            visible:     false,
+            y_align:     Clutter.ActorAlign.CENTER,
+        });
+        this._userAvatar.set_size(28, 28);
+
         this._entry = new St.Entry({
             style_class: 'bubble-entry',
             hint_text:   'Message…',
@@ -688,6 +753,7 @@ export default class BubbleExtension extends Extension {
         });
         this._sendBtn.connect('clicked', () => this._send());
 
+        inputRow.add_child(this._userAvatar);
         inputRow.add_child(this._entry);
         inputRow.add_child(this._sendBtn);
 
@@ -961,6 +1027,11 @@ export default class BubbleExtension extends Extension {
             w.remove_style_class_name('bubble-status-thinking');
             w.add_style_class_name(cls);
         }
+
+        // Drive the model avatar quadrant from the daemon's state. When an avatar
+        // exists, it replaces the status pill entirely.
+        this._setModelAvatarMood(this._moodForState(this._statusState, detail));
+        this._syncAvatarDisplay();
     }
 
     _startThinkingPulse() {
@@ -992,6 +1063,8 @@ export default class BubbleExtension extends Extension {
         if (this._thinkingPulseId) {
             this._stopThinkingPulse();
             this._setStatus('chatting');
+        } else if (this._modelAvatarPath) {
+            this._setModelAvatarMood('excited');
         }
     }
 
@@ -1002,6 +1075,136 @@ export default class BubbleExtension extends Extension {
         this._proposalRejectBtn.visible = hasPending;
         this._proposalAgreeBtn.visible = hasPending && !approved;
         this._proposalLabel.set_text(approved ? 'Self draft agreed' : 'Self draft pending');
+    }
+
+    // -----------------------------------------------------------------------
+    // Avatars
+    // -----------------------------------------------------------------------
+    _refreshAvatars() {
+        if (!this._proxy) return;
+        this._proxy.call(
+            'GetAvatars',
+            null,
+            Gio.DBusCallFlags.NONE,
+            2000,
+            null,
+            (source, result) => {
+                try {
+                    const [avatarsJson] = source.call_finish(result).deepUnpack();
+                    const info = JSON.parse(avatarsJson || '{}');
+                    this._modelAvatarPath = info.model || '';
+                    this._userAvatarPath = info.user || '';
+                    this._syncAvatarDisplay();
+                } catch (e) {
+                    console.warn(`[Bubble] GetAvatars failed: ${e}`);
+                }
+            },
+        );
+    }
+
+    _applyAvatarChange(kind, path) {
+        if (kind === 'model') {
+            this._modelAvatarPath = path || '';
+            this._avatarStatusPeek = false;
+        } else if (kind === 'user') {
+            this._userAvatarPath = path || '';
+            try {
+                this.getSettings().set_string('user-avatar-path', this._userAvatarPath);
+            } catch (_e) {}
+        }
+        this._syncAvatarDisplay();
+    }
+
+    _syncAvatarDisplay() {
+        const hasModel = Boolean(this._modelAvatarPath);
+        if (this._modelAvatar) {
+            this._modelAvatar.visible = hasModel && !this._avatarStatusPeek;
+            if (hasModel)
+                this._setModelAvatarMood(this._modelAvatarMood, true);
+        }
+        if (this._statusPill)
+            this._statusPill.visible = !hasModel || this._avatarStatusPeek;
+
+        const hasUser = Boolean(this._userAvatarPath);
+        if (this._userAvatar) {
+            this._userAvatar.visible = hasUser;
+            if (hasUser) {
+                const uri = Gio.File.new_for_path(this._userAvatarPath).get_uri();
+                this._userAvatar.set_style(
+                    `background-image: url("${uri}"); ` +
+                    'background-size: cover; background-position: center;'
+                );
+            } else {
+                this._userAvatar.set_style('');
+            }
+        }
+    }
+
+    _toggleAvatarStatusPeek() {
+        if (!this._modelAvatarPath) return;
+        this._avatarStatusPeek = !this._avatarStatusPeek;
+        this._syncAvatarDisplay();
+    }
+
+    _moodForState(state, detail = '') {
+        const s = String(state || '').toLowerCase();
+        const d = String(detail || '').toLowerCase();
+        if (s === 'sleeping' || s === 'napping')
+            return 'dreaming';
+        if (s === 'thinking' || d.includes('consulting') || d.includes('synthesizing'))
+            return 'thoughtful';
+        if (s === 'chatting')
+            return 'excited';
+        return 'neutral';
+    }
+
+    _moodFromText(text) {
+        const t = String(text || '').toLowerCase();
+        if (!t)
+            return null;
+        // The daemon's status signals are authoritative for sleep/dream. Here we
+        // only refine the post-response face using what the model actually said.
+        if (/(^|\b)(dream|dreaming|sleep|sleeping|good ?night|bedtime)(\b|$)/.test(t))
+            return 'dreaming';
+        if (/(^|\b)(hmm|thinking|consider|perhaps|maybe|wonder|ponder|curious)(\b|$)/.test(t))
+            return 'thoughtful';
+        if (/[!]|(^|\b)(wow|great|awesome|exciting|excited|love|amazing|yay|fantastic)(\b|$)/.test(t))
+            return 'excited';
+        return 'neutral';
+    }
+
+    _setModelAvatarMood(mood, force = false) {
+        const normalized = ['excited', 'dreaming', 'neutral', 'thoughtful'].includes(mood)
+            ? mood
+            : 'neutral';
+        if (!force && normalized === this._modelAvatarMood)
+            return;
+        this._modelAvatarMood = normalized;
+        if (!this._modelAvatar || !this._modelAvatarPath)
+            return;
+
+        // 2x2 grid: 0 excited TL, 1 dreaming TR, 2 neutral BL, 3 thoughtful BR
+        const pos = {
+            excited:   '0% 0%',
+            dreaming:  '100% 0%',
+            neutral:   '0% 100%',
+            thoughtful:'100% 100%',
+        }[normalized] || '0% 100%';
+
+        const file = Gio.File.new_for_path(this._modelAvatarPath);
+        let uri = file.get_uri();
+        try {
+            const info = file.query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null);
+            const mtime = info.get_attribute_uint64('time::modified');
+            uri = `${uri}?v=${mtime}`;
+        } catch (_e) {}
+        // background-size 200% makes one quadrant fill the widget.
+        this._modelAvatar.set_style(
+            `background-image: url("${uri}"); ` +
+            'background-size: 200% 200%; ' +
+            `background-position: ${pos}; ` +
+            'background-repeat: no-repeat;'
+        );
     }
 
     _startStreamWatchdog(token) {

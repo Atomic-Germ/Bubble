@@ -1,7 +1,7 @@
 import base64
 import json
 
-from bubble_daemon import bd
+import bubble_daemon as bd
 
 
 # Minimal valid 1x1 PNG.

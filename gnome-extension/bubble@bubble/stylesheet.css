@@ -17,6 +17,28 @@
     spacing:       6px;
 }
 
+.bubble-model-avatar {
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background-color: rgba(255, 255, 255, 0.04);
+    margin-right: 4px;
+}
+
+.bubble-model-avatar:hover {
+    border-color: rgba(255, 255, 255, 0.28);
+}
+
+.bubble-user-avatar {
+    width: 28px;
+    height: 28px;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background-color: rgba(255, 255, 255, 0.04);
+    margin-right: 2px;
+}
+
 .bubble-title {
     font-size:   13px;
     font-weight: bold;

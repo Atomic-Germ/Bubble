@@ -39,5 +39,15 @@
       </description>
     </key>
 
+    <key name="user-avatar-path" type="s">
+      <default>''</default>
+      <summary>User Avatar Path</summary>
+      <description>
+        Path to the image the user has chosen as their avatar. The extension
+        copies it into Bubble's data directory via the daemon. Empty means no
+        user avatar is set.
+      </description>
+    </key>
+
   </schema>
 </schemalist>

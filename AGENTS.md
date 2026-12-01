@@ -75,6 +75,7 @@ The daemon parses these from model output after each response:
 | `unnote` | Remove scratchpad | `[[BUBBLE:unnote:key]]` or `[[BUBBLE:unnote:*]]` |
 | `system` | Self-prompt proposal/commit | `[[BUBBLE:system:propose:...]]` / `[[BUBBLE:system:commit]]` |
 | `sleep` | Request rest | `[[BUBBLE:sleep:nap]]` / `[[BUBBLE:sleep:sleep]]` / `[[BUBBLE:sleep]]` |
+| `avatar` | Create/clear model avatar | `[[BUBBLE:avatar]]` / `[[BUBBLE:avatar:create:description]]` / `[[BUBBLE:avatar:clear]]` |
 | `prior_context` | Synthesized conversation summary | `[[BUBBLE:prior_context]]...[[/BUBBLE:prior_context]]` |
 
 Key regex patterns (daemon, line ~707-738): `_RE_REMEMBER`, `_RE_FORGET`, `_RE_NOTE`, `_RE_UNNOTE`, `_RE_SYSTEM`, `_RE_SLEEP`, `_RE_PRIOR_BLOCK`.
@@ -157,6 +158,10 @@ The model can propose identity revisions:
 - `TriggerNudge()` — manual nudge (testing)
 - `WriteMemory(key, value)` — remember a fact
 - `SetSelfPromptProposalApproval(approved)` — approve/reject self-prompt
+- `SetUserAvatar(path)` → ok — copy user-chosen image into Bubble data dir
+- `ClearUserAvatar()` — remove user avatar
+- `CreateModelAvatar(description)` — generate/regenerate model avatar (async)
+- `ClearModelAvatar()` — remove model avatar
 
 ### Query methods
 - `GetSystemPrompt()` → prompt text
@@ -164,6 +169,7 @@ The model can propose identity revisions:
 - `ReadMemory(key)` → value
 - `GetMemory()` → JSON memory
 - `GetSelfPromptProposal()` → (proposal, approved)
+- `GetAvatars()` → JSON `{model, user}` paths
 - `Ping()` → "pong"
 
 ### State methods
@@ -179,6 +185,7 @@ The model can propose identity revisions:
 - `NudgeStart(token)` — daemon initiating unsolicited message
 - `StatusChanged(state, detail)` — daemon status
 - `SelfPromptProposalChanged(has_pending, approved)` — proposal state
+- `AvatarChanged(kind, path)` — model/user avatar created or cleared
 
 ## File paths (daemon runtime)
 
@@ -188,6 +195,8 @@ The model can propose identity revisions:
 | `~/.local/share/bubble/memory-backups/` | Timestamped memory backups |
 | `~/.local/share/bubble/scratch.json` | Working notes (scratchpad) |
 | `~/.local/share/bubble/system_prompt.txt` | Persisted system prompt |
+| `~/.local/share/bubble/avatar-model.png` | Occupant avatar (2x2 chibi grid) |
+| `~/.local/share/bubble/avatar-user.png` | User-selected avatar |
 | `$XDG_RUNTIME_DIR/bubble_daily.json` | Daily exchange log (slow-wave input) |
 
 ## Common gotchas
