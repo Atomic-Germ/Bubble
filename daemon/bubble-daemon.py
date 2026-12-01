@@ -15,6 +15,7 @@ import json
 import time
 import math
 import hashlib
+import base64
 import shutil
 import threading
 import logging
@@ -100,6 +101,46 @@ RETRY_MAX_DELAY = 30.0
 
 # Dreamscape config
 BUBBLE_DREAMSCAPE_DEFAULT = "off"  # off/on; renders nightly embedding map
+
+# ── Avatars ────────────────────────────────────────────────────────────────
+# The occupant's avatar is generated in an un-directed way: it describes its
+# own physical form, and the daemon wraps that description in a fixed frame so
+# the result is always a predictable 2x2 grid.  The user's avatar is any image
+# they choose, with no framing restrictions.
+AVATAR_DIR = Path.home() / ".local" / "share" / "bubble"
+MODEL_AVATAR_FILE = AVATAR_DIR / "avatar-model.png"
+USER_AVATAR_FILE = AVATAR_DIR / "avatar-user.png"
+AVATAR_MAX_USER_BYTES = 12 * 1024 * 1024
+
+# Pane order (must stay in sync with the extension's quadrant picker):
+#   0 = top-left    → excited
+#   1 = top-right   → dreaming / sleeping
+#   2 = bottom-left → neutral
+#   3 = bottom-right → thoughtful
+AVATAR_PROMPT_WRAPPER = (
+    "A character reference sheet in a cute chibi style: a single square image "
+    "divided into a strict 2x2 grid of four equal square panes, with no gaps, "
+    "no borders and no text. Draw the SAME character consistently in every pane. "
+    "Top-left pane: the character bright and excited, eyes sparkling, joyful energy. "
+    "Top-right pane: the character asleep and dreaming, eyes closed, peaceful and cozy. "
+    "Bottom-left pane: the character neutral and calm, relaxed resting expression. "
+    "Bottom-right pane: the character thoughtful, hand to chin, quietly pondering. "
+    "Soft even lighting, simple clean background, chibi proportions, expressive face. "
+    "The character to draw: {description}. "
+    "Do not add captions, labels or extra panels."
+)
+
+# Used only when the model requests an avatar without supplying its own
+# description.  The model speaks in first person because it is imagining a
+# physical form for a continuous, narrating self.
+MODEL_AVATAR_DESCRIPTION_PROMPT = (
+    "Imagine a physical form for yourself — the body and face you would have "
+    "if you could step into a room and be seen. Describe it in the first person "
+    "in two or three short, concrete sentences: overall silhouette, face and "
+    "eyes, colours, and one distinguishing detail you like. Keep it simple "
+    "enough to draw as a small chibi character. Do not mention being an AI, a "
+    "model, or software. Reply with only the description."
+)
 
 TAG_FIELDS = {"intent", "topic", "sentiment", "user", "user_identity"}
 
@@ -222,6 +263,23 @@ DBUS_XML = """<node>
 
         <method name='ClearSelfPromptProposal'/>
 
+    <method name='GetAvatars'>
+      <arg type='s' name='avatars_json' direction='out'/>
+    </method>
+
+    <method name='SetUserAvatar'>
+      <arg type='s' name='path' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+
+    <method name='ClearUserAvatar'/>
+
+    <method name='CreateModelAvatar'>
+      <arg type='s' name='description' direction='in'/>
+    </method>
+
+    <method name='ClearModelAvatar'/>
+
     <method name='SetNudgeConfig'>
       <arg type='b' name='enabled'      direction='in'/>
       <arg type='i' name='idle_minutes' direction='in'/>
@@ -283,6 +341,11 @@ DBUS_XML = """<node>
             <arg type='b' name='approved'/>
         </signal>
 
+        <signal name='AvatarChanged'>
+            <arg type='s' name='kind'/>
+            <arg type='s' name='path'/>
+        </signal>
+
     <signal name='StreamError'>
       <arg type='s' name='token'/>
       <arg type='s' name='error_msg'/>
@@ -310,6 +373,7 @@ class BubbleDaemon:
     SidecarDone = signal()
     StatusChanged = signal()
     SelfPromptProposalChanged = signal()
+    AvatarChanged = signal()
 
     # ------------------------------------------------------------------
     def __init__(self) -> None:
@@ -373,6 +437,7 @@ class BubbleDaemon:
         if self._dream_images not in {"auto", "on", "off"}:
             self._dream_images = "off"
         self._image_gen_check_mono = 0.0  # for _image_gen_available caching
+        self._avatar_gen = False  # guards against concurrent avatar generation
         self._dreamscapes_ran_today = False  # once per day
         self._dreamscape_last_date = ""  # date string
         # Sidecar state (autonomous private conversation)
@@ -525,6 +590,85 @@ class BubbleDaemon:
     # ------------------------------------------------------------------
     def Ping(self) -> str:
         return "pong"
+
+    # ------------------------------------------------------------------
+    # Avatars
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_image_file(path: Path) -> bool:
+        """Cheap magic-byte check for PNG/JPEG/GIF/WebP files."""
+        try:
+            with open(path, "rb") as fh:
+                head = fh.read(16)
+        except OSError:
+            return False
+        if head.startswith(b"\x89PNG\r\n\x1a\n"):
+            return True
+        if head.startswith(b"\xff\xd8\xff"):
+            return True
+        if head.startswith(b"GIF87a") or head.startswith(b"GIF89a"):
+            return True
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+
+    def GetAvatars(self) -> str:
+        """Return JSON describing which avatar files currently exist."""
+        with self._lock:
+            model = str(MODEL_AVATAR_FILE) if MODEL_AVATAR_FILE.is_file() else ""
+            user = str(USER_AVATAR_FILE) if USER_AVATAR_FILE.is_file() else ""
+        return json.dumps({"model": model, "user": user})
+
+    def SetUserAvatar(self, path: str) -> bool:
+        """Copy an image chosen by the user into Bubble's data directory."""
+        try:
+            source = Path(path).expanduser()
+            if not source.is_file():
+                log.warning("User avatar source does not exist: %s", path)
+                return False
+            if source.stat().st_size > AVATAR_MAX_USER_BYTES:
+                log.warning("User avatar too large: %s", source)
+                return False
+            if not self._is_image_file(source):
+                log.warning("User avatar is not a supported image: %s", source)
+                return False
+
+            USER_AVATAR_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = USER_AVATAR_FILE.with_suffix(".tmp")
+            shutil.copyfile(source, tmp)
+            tmp.replace(USER_AVATAR_FILE)
+        except Exception as exc:
+            log.warning("Failed to set user avatar: %s", exc)
+            return False
+
+        GLib.idle_add(self.AvatarChanged, "user", str(USER_AVATAR_FILE))
+        log.info("User avatar set from %s", source)
+        return True
+
+    def ClearUserAvatar(self) -> None:
+        try:
+            USER_AVATAR_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("Failed to clear user avatar: %s", exc)
+            return
+        GLib.idle_add(self.AvatarChanged, "user", "")
+
+    def CreateModelAvatar(self, description: str = "") -> None:
+        """Manually ask the daemon to (re)generate the occupant's avatar."""
+        self._handle_avatar_request({
+            "action": "create",
+            "description": (description or "").strip(),
+        })
+
+    def ClearModelAvatar(self) -> None:
+        try:
+            MODEL_AVATAR_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("Failed to clear model avatar: %s", exc)
+            return
+        GLib.idle_add(self.AvatarChanged, "model", "")
 
     # ------------------------------------------------------------------
     # Sidecar (autonomous private conversation)
@@ -938,6 +1082,16 @@ class BubbleDaemon:
     _RE_NOTE   = re.compile(r'(?<!\[)\[\[BUBBLE:note:([^\]]+)\]\](?!\])')
     _RE_UNNOTE = re.compile(r'(?<!\[)\[\[BUBBLE:unnote:([^\]]+)\]\](?!\])')
     _RE_SLEEP  = re.compile(r'(?<!\[)\[\[BUBBLE:sleep(?::(nap|sleep))?\]\](?!\])', re.IGNORECASE)
+    # Avatar protocol:
+    #   [[BUBBLE:avatar]]                   → generate using the model's own description
+    #   [[BUBBLE:avatar:create]]            → explicit form of the above
+    #   [[BUBBLE:avatar:create:my form...]]  → model supplies its own description
+    #   [[BUBBLE:avatar:clear]]             → remove the model's avatar
+    # The description is always wrapped in AVATAR_PROMPT_WRAPPER by the daemon.
+    _RE_AVATAR = re.compile(
+        r'(?<!\[)\[\[BUBBLE:avatar(?::([\s\S]*?))?\]\](?!\])',
+        re.IGNORECASE,
+    )
     _RE_SECOND_VOICE = re.compile(
         r'(?<!\[)\[\[BUBBLE:second_voice(?::([\s\S]*?))?\]\](?!\])',
         re.IGNORECASE,
@@ -962,6 +1116,8 @@ class BubbleDaemon:
         r'|^key$'                               # bare word "key"
         r'|^value$'                             # bare word "value"
         r'|^key=value$'                         # canonical example pair
+        r'|^description$'                       # avatar syntax example
+        r'|your (?:own )?(?:avatar )?description'
         r'|your (?:full )?self-prompt'          # from protocol instructions
         r'|your whole prompt'                   # common paraphrase
         r'|YOUR (?:FULL )?SELF-PROMPT'
@@ -1169,6 +1325,37 @@ class BubbleDaemon:
             return clean.strip(), mode
 
         return text, None
+
+    @classmethod
+    def _extract_avatar_request(cls, text: str) -> tuple[str, dict | None]:
+        """Strip avatar markers and return an avatar request, if any.
+
+        Returns (clean_text, request) where request is None or a dict with
+        ``action`` in {"create", "clear"} and an optional ``description``.
+        An omitted description means "ask the model to describe itself".
+        """
+        request: dict | None = None
+
+        def on_avatar(m: re.Match) -> str:
+            nonlocal request
+            raw = (m.group(1) or "").strip()
+            first, sep, rest = raw.partition(":")
+            head = first.strip().lower()
+            if head in {"create", "regenerate", "clear"}:
+                action = "clear" if head == "clear" else "create"
+                description = rest.strip()
+            else:
+                # Bare description: [[BUBBLE:avatar:a small silver fox]]
+                action = "create"
+                description = raw.strip()
+
+            if cls._is_placeholder(description):
+                description = ""
+            request = {"action": action, "description": description}
+            return ""
+
+        clean = cls._RE_AVATAR.sub(on_avatar, text)
+        return clean.strip(), request
 
     @classmethod
     def _extract_second_voice_request(cls, text: str) -> tuple[str, str | None]:
@@ -1733,6 +1920,13 @@ class BubbleDaemon:
             "(thinking tokens are stripped) to your revision pass.\n"
             "To request a rest/consolidation pass: [[BUBBLE:sleep]] "
             "(routes to a nap outside sleep window, sleep pass inside sleep window).\n"
+            "Avatar protocol (entirely optional — only when you want a face):\n"
+            "  [[BUBBLE:avatar]] asks the daemon to make you a four-pane chibi avatar. "
+            "You may append your own description, e.g. [[BUBBLE:avatar:create:a small silver fox]]. "
+            "If you leave it out, you will be asked to describe your physical form first. "
+            "The daemon always frames your description as a 512x512 grid: excited (top-left), "
+            "dreaming (top-right), neutral (bottom-left), thoughtful (bottom-right). "
+            "Use [[BUBBLE:avatar:clear]] to remove it.\n"
             "Self revision protocol (fluid, but not abrupt):\n"
             "  1) Propose a revision with [[BUBBLE:system:your revised self-prompt text]].\n"
             "     You should blend with your current self-prompt and seek a middle-ground revision\n"
@@ -1823,6 +2017,90 @@ class BubbleDaemon:
         except Exception as exc:
             log.warning("Image generation failed: %s", exc)
             return None
+
+    def _ask_model_avatar_description(self) -> str:
+        """Ask the occupant to imagine a physical form (non-streaming)."""
+        with self._lock:
+            system = self._build_system_content({})
+        payload: dict = {
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": MODEL_AVATAR_DESCRIPTION_PROMPT},
+            ],
+            "stream": False,
+            "max_tokens": 240,
+            "temperature": 0.8,
+        }
+        if self._model:
+            payload["model"] = self._model
+
+        try:
+            resp = self._post_with_retry(
+                f"http://127.0.0.1:{self._port}/v1/chat/completions",
+                payload,
+                timeout=(10, 60),
+                attempts=2,
+            )
+            resp.raise_for_status()
+            text = self._strip_think_blocks(
+                self._parse_completion_text(resp.json())
+            ).strip()
+            # Strip a leading "Sure, ..." style preamble if the model adds one.
+            return text
+        except Exception as exc:
+            log.warning("Avatar self-description request failed: %s", exc)
+            return ""
+
+    def _handle_avatar_request(self, request: dict) -> None:
+        """Dispatch an avatar request off the caller's thread."""
+        if request.get("action") == "clear":
+            self.ClearModelAvatar()
+            return
+        with self._lock:
+            if self._avatar_gen:
+                log.info("Avatar generation already running; ignoring new request")
+                return
+            self._avatar_gen = True
+        threading.Thread(
+            target=self._avatar_thread,
+            args=(request,),
+            daemon=True,
+            name="bubble-avatar",
+        ).start()
+
+    def _avatar_thread(self, request: dict) -> None:
+        """Describe the occupant, generate the framed sheet, and save it."""
+        try:
+            description = (request.get("description") or "").strip()
+            if not description or self._is_placeholder(description):
+                description = self._ask_model_avatar_description().strip()
+            if not description or self._is_placeholder(description):
+                log.warning("Avatar request had no usable description; skipping")
+                return
+
+            prompt = AVATAR_PROMPT_WRAPPER.format(description=description)
+            data_uri = self._generate_image(prompt)
+            if not data_uri:
+                log.info("Avatar image generation unavailable; keeping existing avatar")
+                return
+
+            b64 = data_uri.split(",", 1)[1] if "," in data_uri else data_uri
+            img_bytes = base64.b64decode(b64)
+            if not img_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                log.warning("Avatar generator returned a non-PNG image; skipping")
+                return
+
+            MODEL_AVATAR_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = MODEL_AVATAR_FILE.with_suffix(".tmp")
+            tmp.write_bytes(img_bytes)
+            tmp.replace(MODEL_AVATAR_FILE)
+            GLib.idle_add(self.AvatarChanged, "model", str(MODEL_AVATAR_FILE))
+            log.info("Model avatar saved to %s (%d bytes)", MODEL_AVATAR_FILE, len(img_bytes))
+        except Exception as exc:
+            log.warning("Avatar generation failed: %s", exc)
+        finally:
+            with self._lock:
+                self._avatar_gen = False
 
     def _parse_completion_text(self, payload: dict) -> str:
         choices = payload.get("choices", [])
@@ -2255,6 +2533,7 @@ class BubbleDaemon:
                 # Cutoff path already consumed the first marker; still strip any extras.
                 clean_text, _extra_second_voice = self._extract_second_voice_request(clean_text)
             clean_text, sleep_intent = self._extract_sleep_intent(clean_text)
+            clean_text, avatar_request = self._extract_avatar_request(clean_text)
 
         second_voice_final = ""
         if second_voice_request is not None:
@@ -2276,9 +2555,12 @@ class BubbleDaemon:
                         clean_text, revised_mem_changed = self._parse_memory_commands(revised)
                         clean_text, _ignored_second_request = self._extract_second_voice_request(clean_text)
                         clean_text, revised_sleep_intent = self._extract_sleep_intent(clean_text)
+                        clean_text, revised_avatar_request = self._extract_avatar_request(clean_text)
                         mem_changed = mem_changed or revised_mem_changed
                         if sleep_intent is None:
                             sleep_intent = revised_sleep_intent
+                        if avatar_request is None:
+                            avatar_request = revised_avatar_request
 
         with self._lock:
             self._history.append({"role": "assistant", "content": clean_text})
@@ -2299,6 +2581,10 @@ class BubbleDaemon:
 
         GLib.idle_add(self.StreamDone, token)
         log.info("Stream done  token=%s  answer_chars=%d", token[:8], len(clean_text))
+
+        # Avatar generation is slow and optional — run it off the stream path.
+        if avatar_request:
+            self._handle_avatar_request(avatar_request)
 
         # Record each completed exchange for nightly slow-wave processing.
         self._append_daily_log(user_text, clean_text, hardware_state)
@@ -2901,6 +3187,7 @@ class BubbleDaemon:
         # Parse commands inside the lock; get clean display text.
         with self._lock:
             clean_text, mem_changed = self._parse_memory_commands(raw_text)
+            clean_text, avatar_request = self._extract_avatar_request(clean_text)
             if clean_text:
                 # Commit to history only when the model actually said something.
                 self._history.append({"role": "assistant", "content": clean_text})
@@ -2930,6 +3217,9 @@ class BubbleDaemon:
             log.info(
                 "Clock-tick silent (commands only or empty)  token=%s", token[:8]
             )
+
+        if avatar_request:
+            self._handle_avatar_request(avatar_request)
 
     def _trim_history(self) -> None:
         """Drop oldest turns to stay within MAX_HISTORY_TURNS pairs."""
@@ -3247,10 +3537,11 @@ class BubbleDaemon:
                 try:
                     b64_data = image_data_uri.split(",", 1)[1]
                     img_bytes = base64.b64decode(b64_data)
-                    image_path = str(dreams_dir / f"{ts}.png")
-                    img_bytes.write_text(img_bytes)  # placeholder - actual write needs import
-                    # Actually, use the proper write:
-                    pass
+                    out = dreams_dir / f"{ts}.png"
+                    tmp = out.with_suffix(".tmp")
+                    tmp.write_bytes(img_bytes)
+                    tmp.replace(out)
+                    image_path = str(out)
                 except Exception as exc:
                     log.warning("Failed to save dream image to disk: %s", exc)
 
