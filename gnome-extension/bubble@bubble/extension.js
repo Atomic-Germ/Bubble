@@ -23,6 +23,12 @@ const DBUS_IFACE = `<node>
       <arg type='s' name='token'        direction='in'/>
       <arg type='s' name='context_json' direction='in'/>
     </method>
+    <method name='SendMessageWithImages'>
+      <arg type='s' name='message'      direction='in'/>
+      <arg type='s' name='token'        direction='in'/>
+      <arg type='s' name='context_json' direction='in'/>
+      <arg type='s' name='images_json'  direction='in'/>
+    </method>
     <method name='SetSystemPrompt'>
       <arg type='s' name='prompt' direction='in'/>
     </method>
@@ -128,6 +134,11 @@ const DBUS_IFACE = `<node>
         <signal name='SidecarDone'>
             <arg type='s' name='token' direction='in'/>
         </signal>
+    <signal name='StreamImage'>
+      <arg type='s' name='token'/>
+      <arg type='s' name='image_path'/>
+      <arg type='s' name='alt_text'/>
+    </signal>
     <signal name='StreamError'>
       <arg type='s' name='token'/>
       <arg type='s' name='error_msg'/>
@@ -197,11 +208,7 @@ export default class BubbleExtension extends Extension {
         this._statusPill = null;
         this._thinkingPulseId = 0;
         this._thinkingPulseOn = false;
-        this._modelAvatar = null;
-        this._modelAvatarPath = '';
-        this._modelAvatarMood = 'neutral';
-        this._userAvatarPath = '';
-        this._avatarStatusPeek = false;
+        this._pendingImages   = [];
 
         this._buildUI();
         this._connectDaemon();
@@ -485,6 +492,17 @@ export default class BubbleExtension extends Extension {
             return;
         }
 
+        if (signalName === 'StreamImage') {
+            const imagePath = unpacked[1];
+            const altText = unpacked[2] ?? '';
+            if (!this._isActiveStreamToken(token)) return;
+            this._noteFirstToken();
+            this._bumpStreamWatchdog(token);
+            this._addImageMessage('assistant', imagePath, altText);
+            this._scrollToBottom();
+            return;
+        }
+
         if (signalName === 'StreamThink') {
             const text = unpacked[1];
             if (!this._isActiveStreamToken(token)) return;
@@ -731,6 +749,13 @@ export default class BubbleExtension extends Extension {
         });
         this._userAvatar.set_size(28, 28);
 
+        this._attachBtn = new St.Button({
+            style_class: 'bubble-icon-btn bubble-attach-btn',
+            label:       '🖼',
+            can_focus:   false,
+        });
+        this._attachBtn.connect('clicked', () => this._pickImage());
+
         this._entry = new St.Entry({
             style_class: 'bubble-entry',
             hint_text:   'Message…',
@@ -753,13 +778,33 @@ export default class BubbleExtension extends Extension {
         });
         this._sendBtn.connect('clicked', () => this._send());
 
+        this._attachmentRow = _boxLayout({
+            style_class: 'bubble-attachment-row',
+            vertical:    false,
+            visible:     false,
+        });
+        this._attachmentLabel = new St.Label({
+            style_class: 'bubble-attachment-label',
+            y_align:     Clutter.ActorAlign.CENTER,
+            x_expand:    true,
+        });
+        const clearAttachBtn = new St.Button({
+            style_class: 'bubble-icon-btn',
+            label:       '✕',
+            can_focus:   false,
+        });
+        clearAttachBtn.connect('clicked', () => this._clearPendingImages());
+        this._attachmentRow.add_child(this._attachmentLabel);
+        this._attachmentRow.add_child(clearAttachBtn);
+
         inputRow.add_child(this._userAvatar);
+        inputRow.add_child(this._attachBtn);
         inputRow.add_child(this._entry);
         inputRow.add_child(this._sendBtn);
 
-        // Assemble
         this._window.add_child(header);
         this._window.add_child(this._scrollView);
+        this._window.add_child(this._attachmentRow);
         this._window.add_child(inputRow);
 
         Main.layoutManager.addTopChrome(this._window);
@@ -839,58 +884,59 @@ export default class BubbleExtension extends Extension {
         }
 
         const text = this._entry.get_text().trim();
-        if (!text) return;
+        const images = [...(this._pendingImages ?? [])];
+        if (!text && images.length === 0) return;
 
         this._entry.set_text('');
         this._setInputEnabled(false);
         this._streaming = true;
 
-        // Generate UUID synchronously before the D-Bus call so _currentToken
-        // is already set when the first StreamChunk signal arrives.
         const token = GLib.uuid_string_random();
         this._currentToken = token;
-        // No first-token deadline: show a pulsing "thinking" state until the
-        // model actually starts producing tokens.
         this._startThinkingPulse();
 
-        // Add UI bubbles — kept separate from the proxy call so a UI error
-        // can never prevent the message from reaching the daemon.
         try {
-            this._addMessage('user', text);
+            const display = text || (images.length ? '[Image attached]' : '');
+            this._addMessage('user', display);
+            for (const img of images)
+                this._addImageMessage('user', img, 'Attached image');
             this._streamLabel = this._addMessage('assistant', '');
             this._scrollToBottom();
         } catch (e) {
             console.error(`[Bubble] UI error in _send: ${e}`);
         }
 
+        const method = images.length > 0 ? 'SendMessageWithImages' : 'SendMessage';
+        const variant = images.length > 0
+            ? new GLib.Variant('(ssss)', [text, token, this._buildContext(), JSON.stringify(images)])
+            : new GLib.Variant('(sss)', [text, token, this._buildContext()]);
+
         this._proxy.call(
-            'SendMessage',
-            new GLib.Variant('(sss)', [text, token, this._buildContext()]),
+            method,
+            variant,
             Gio.DBusCallFlags.NONE,
             SENDMESSAGE_TIMEOUT_MS,
             null,
             (_proxy, result) => {
                 try {
                     _proxy.call_finish(result);
+                    if (this._currentToken === token)
+                        this._clearPendingImages();
                 } catch (e) {
                     const msg = String(e?.message ?? e ?? '');
                     if (!this._daemonHasOwner() || this._isDaemonUnavailableError(msg)) {
                         this._recoverFromDaemonUnavailable(token, msg);
                         return;
                     }
-                    // While this request token is still active, treat callback
-                    // errors as non-fatal and keep waiting for stream signals.
-                    // D-Bus ack timeouts and transient bus delays can occur even
-                    // when the daemon later delivers chunks.
                     if (this._streaming && this._currentToken === token) {
-                        console.warn(`[Bubble] SendMessage ack issue for ${token}; awaiting stream signals (${msg})`);
+                        console.warn(`[Bubble] ${method} ack issue for ${token}; awaiting stream signals (${msg})`);
                         this._setStatus('chatting', 'waiting for daemon');
                         if (this._streamLabel && !this._streamLabel.get_text().trim()) {
                             this._streamLabel.set_text('…waiting for daemon');
                         }
                         return;
                     }
-                    console.error(`[Bubble] SendMessage error: ${e}`);
+                    console.error(`[Bubble] ${method} error: ${e}`);
                     if (this._streamLabel) {
                         this._streamLabel.add_style_class_name('bubble-error');
                         this._streamLabel.set_text(`⚠ ${e.message}`);
@@ -942,22 +988,23 @@ export default class BubbleExtension extends Extension {
                         this._historyRestored = true;
                         return;
                     }
-                    // Mark restored before rendering so a render error can't
-                    // cause a duplicate restore on the next reconnect.
                     this._historyRestored = true;
                     for (const m of history) {
                         if (!m || (m.role !== 'user' && m.role !== 'assistant'))
                             continue;
                         if (typeof m.content !== 'string' || !m.content.trim())
                             continue;
-                        const label = this._addMessage(m.role, m.content);
-                        if (m.role === 'assistant') {
-                            try {
-                                label.clutter_text.set_markup(this._markdownToPango(m.content));
-                            } catch (_e) {
-                                // Invalid markup — plain text already displayed.
+                        const parts = this._splitContentAndImages(m.content);
+                        if (parts.text) {
+                            const label = this._addMessage(m.role, parts.text);
+                            if (m.role === 'assistant') {
+                                try {
+                                    label.clutter_text.set_markup(this._markdownToPango(parts.text));
+                                } catch (_e) {}
                             }
                         }
+                        for (const img of parts.images)
+                            this._addImageMessage(m.role, img, 'Image');
                     }
                     if (history.length) {
                         console.log(`[Bubble] Restored ${history.length} messages from history`);
@@ -965,8 +1012,6 @@ export default class BubbleExtension extends Extension {
                     }
                 } catch (e) {
                     console.error(`[Bubble] GetHistory error: ${e}`);
-                    // The daemon was reachable but the call failed; retry once
-                    // shortly, and stop if the extension is disabled.
                     if (!this._historyRestored && this._proxy) {
                         GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
                             if (!this._historyRestored && this._proxy)
@@ -986,6 +1031,7 @@ export default class BubbleExtension extends Extension {
         this._clearStreamWatchdog();
         this._stopThinkingPulse();
         this._resetStreamingState();
+        this._clearPendingImages();
         this._setInputEnabled(true);
         this._setStatus('hanging-out', 'idle');
         this._msgBox.get_children().forEach(c => c.destroy());
@@ -1243,6 +1289,99 @@ export default class BubbleExtension extends Extension {
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
+    _splitContentAndImages(content) {
+        const lines = String(content ?? '').split('\n');
+        const textLines = [];
+        const images = [];
+        for (const line of lines) {
+            const m = line.match(/^\[image:\s*(.+)\]\s*$/i);
+            if (m)
+                images.push(m[1].trim());
+            else
+                textLines.push(line);
+        }
+        return {text: textLines.join('\n').trim(), images};
+    }
+
+    _clearPendingImages() {
+        this._pendingImages = [];
+        this._updateAttachmentRow();
+    }
+
+    _updateAttachmentRow() {
+        if (!this._attachmentRow || !this._attachmentLabel) return;
+        const count = this._pendingImages?.length ?? 0;
+        this._attachmentRow.visible = count > 0;
+        this._attachmentLabel.set_text(count > 0 ? `🖼 ${count} image${count === 1 ? '' : 's'} attached` : '');
+    }
+
+    _pickImage() {
+        try {
+            const proc = Gio.Subprocess.new(
+                ['zenity', '--file-selection', '--title=Attach image', '--file-filter=Images | *.png *.jpg *.jpeg *.webp *.gif'],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE,
+            );
+            proc.communicate_utf8_async(null, null, (p, res) => {
+                try {
+                    const [, stdout] = p.communicate_utf8_finish(res);
+                    if (!p.get_successful()) return;
+                    const path = String(stdout ?? '').trim();
+                    if (!path) return;
+                    this._pendingImages.push(path);
+                    this._updateAttachmentRow();
+                } catch (e) {
+                    console.warn(`[Bubble] Image picker failed: ${e}`);
+                }
+            });
+        } catch (e) {
+            console.warn(`[Bubble] Could not open image picker: ${e}`);
+        }
+    }
+
+    _addImageMessage(role, imagePath, altText = '') {
+        const isUser = role === 'user';
+        const row = _boxLayout({
+            vertical: false,
+            x_expand: true,
+            x_align:  isUser ? Clutter.ActorAlign.END : Clutter.ActorAlign.START,
+        });
+        const bubble = _boxLayout({
+            style_class: `bubble-msg ${isUser ? 'bubble-msg-user' : 'bubble-msg-assistant'} bubble-msg-image`,
+            vertical:    true,
+        });
+
+        let file = null;
+        try {
+            if (String(imagePath).startsWith('file://'))
+                file = Gio.File.new_for_uri(imagePath);
+            else
+                file = Gio.File.new_for_path(imagePath);
+        } catch (_e) {
+            file = null;
+        }
+
+        if (file) {
+            const icon = new St.Icon({
+                gicon: new Gio.FileIcon({file}),
+                icon_size: 240,
+                style_class: 'bubble-image',
+            });
+            bubble.add_child(icon);
+        }
+
+        const caption = new St.Label({
+            text: altText ? String(altText) : String(imagePath).split('/').pop(),
+            style_class: 'bubble-image-caption',
+        });
+        caption.clutter_text.line_wrap = true;
+        caption.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        bubble.add_child(caption);
+
+        row.add_child(bubble);
+        this._msgBox.add_child(row);
+        return bubble;
+    }
+
     _addMessage(role, text) {
         const isUser = role === 'user';
 

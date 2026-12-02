@@ -342,6 +342,36 @@ class TestSecondVoiceIntent:
 
 
 # ---------------------------------------------------------------------------
+# _extract_draw_requests — intentional image generation
+# ---------------------------------------------------------------------------
+
+class TestDrawIntent:
+    def test_draw_extracts_prompt(self, daemon):
+        text = "Here you go [[BUBBLE:draw:a cozy cabin in snow at dusk]]"
+        clean, prompts = daemon._extract_draw_requests(text)
+        assert prompts == ["a cozy cabin in snow at dusk"]
+        assert "[[BUBBLE:draw:" not in clean
+
+    def test_draw_multiple(self, daemon):
+        text = "[[BUBBLE:draw:first image]] and [[BUBBLE:draw:second image]]"
+        clean, prompts = daemon._extract_draw_requests(text)
+        assert prompts == ["first image", "second image"]
+        assert clean == "and"
+
+    def test_draw_placeholder_ignored(self, daemon):
+        text = "Example: [[BUBBLE:draw:...]]"
+        clean, prompts = daemon._extract_draw_requests(text)
+        assert prompts == []
+        assert clean == "Example:"
+
+    def test_draw_triple_brackets_ignored(self, daemon):
+        text = "Syntax [[[BUBBLE:draw:a cat]]]"
+        clean, prompts = daemon._extract_draw_requests(text)
+        assert prompts == []
+        assert "[[[BUBBLE:draw:a cat]]]" in clean
+
+
+# ---------------------------------------------------------------------------
 # _parse_memory_commands — edge cases / messy output
 # ---------------------------------------------------------------------------
 

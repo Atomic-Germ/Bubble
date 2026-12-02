@@ -14,6 +14,7 @@ import sys
 import json
 import time
 import math
+import base64
 import hashlib
 import base64
 import shutil
@@ -86,7 +87,8 @@ DEFAULT_SECOND_VOICE_PROMPT = (
 DREAM_SUMMARY_TARGET_TOKENS = 4096
 
 # Image generation config (following existing conventions)
-BUBBLE_IMAGE_PORT_DEFAULT = 52627  # after second-voice 2020 and sidecar 52626
+# Default to main serve port; OpenFlowLM can serve imagegen on the same endpoint.
+BUBBLE_IMAGE_PORT_DEFAULT = 0  # 0 = use main daemon port
 BUBBLE_IMAGES_ENABLED_OFF_AUTO_ON = "auto"  # off/auto/on
 BUBBLE_DREAM_IMAGES_DEFAULT = "off"  # only enabled when occupant is vision model
 DREAM_SUMMARY_MAX_CHARS = 40000          # generous cap (~10k tokens), not a target
@@ -222,6 +224,13 @@ DBUS_XML = """<node>
       <arg type='s' name='context_json' direction='in'/>
     </method>
 
+    <method name='SendMessageWithImages'>
+      <arg type='s' name='message'      direction='in'/>
+      <arg type='s' name='token'        direction='in'/>
+      <arg type='s' name='context_json' direction='in'/>
+      <arg type='s' name='images_json'  direction='in'/>
+    </method>
+
     <method name='SetSystemPrompt'>
       <arg type='s' name='prompt' direction='in'/>
     </method>
@@ -346,6 +355,12 @@ DBUS_XML = """<node>
             <arg type='s' name='path'/>
         </signal>
 
+    <signal name='StreamImage'>
+      <arg type='s' name='token'/>
+      <arg type='s' name='image_path'/>
+      <arg type='s' name='alt_text'/>
+    </signal>
+
     <signal name='StreamError'>
       <arg type='s' name='token'/>
       <arg type='s' name='error_msg'/>
@@ -367,6 +382,7 @@ class BubbleDaemon:
     StreamEdit  = signal()
     StreamError = signal()
     NudgeStart  = signal()
+    StreamImage = signal()
     SidecarSummaryChanged = signal()
     SidecarAvailable = signal()
     SidecarError = signal()
@@ -428,7 +444,9 @@ class BubbleDaemon:
         self._second_voice_check_mono = 0.0
         self._second_voice_available_cached = False
         # Image generation config
-        self._image_port = self._get_int_env("BUBBLE_IMAGE_PORT", BUBBLE_IMAGE_PORT_DEFAULT, 1, 65535)
+        self._image_port = self._get_int_env("BUBBLE_IMAGE_PORT", BUBBLE_IMAGE_PORT_DEFAULT, 0, 65535)
+        if self._image_port == 0:
+            self._image_port = self._port
         self._images_enabled = os.environ.get("BUBBLE_IMAGES_ENABLED", BUBBLE_IMAGES_ENABLED_OFF_AUTO_ON).strip().lower()
         if self._images_enabled not in {"auto", "on", "off"}:
             self._images_enabled = "auto"
@@ -437,6 +455,8 @@ class BubbleDaemon:
         if self._dream_images not in {"auto", "on", "off"}:
             self._dream_images = "off"
         self._image_gen_check_mono = 0.0  # for _image_gen_available caching
+        self._image_gen_available_cached = False
+        self._image_dir = Path.home() / ".local" / "share" / "bubble" / "images"
         self._avatar_gen = False  # guards against concurrent avatar generation
         self._dreamscapes_ran_today = False  # once per day
         self._dreamscape_last_date = ""  # date string
@@ -1109,6 +1129,12 @@ class BubbleDaemon:
         r'\[\[BUBBLE:dream_dropped\]\]([\s\S]*?)\[\[/BUBBLE:dream_dropped\]\]',
         re.IGNORECASE,
     )
+    # Intentional image generation request. Small-model friendly: plain text
+    # command, parsed after response completion, no tool-calling required.
+    _RE_DRAW = re.compile(
+        r'(?<!\[)\[\[BUBBLE:draw:([\s\S]*?)\]\](?!\])',
+        re.IGNORECASE,
+    )
     # Placeholder patterns that mark an argument as a syntax example rather
     # than a real command.  Checked against the stripped argument string.
     _RE_PLACEHOLDER = re.compile(
@@ -1297,6 +1323,20 @@ class BubbleDaemon:
             self._save_scratch_unlocked()
 
         return clean.strip(), changed
+
+    @classmethod
+    def _extract_draw_requests(cls, text: str) -> tuple[str, list[str]]:
+        """Strip [[BUBBLE:draw:...]] commands and return requested prompts."""
+        prompts: list[str] = []
+
+        def on_draw(m: re.Match) -> str:
+            prompt = (m.group(1) or "").strip()
+            if prompt and not cls._is_placeholder(prompt):
+                prompts.append(prompt)
+            return ""
+
+        clean = cls._RE_DRAW.sub(on_draw, text)
+        return clean.strip(), prompts
 
     def _extract_sleep_intent(self, text: str) -> tuple[str, str | None]:
         """Strip explicit sleep markers and infer intent mode.
@@ -1500,6 +1540,143 @@ class BubbleDaemon:
 
     def SendMessage(self, message: str, token: str, context_json: str) -> None:
         """Queue a user message for streaming; token is provided by the caller."""
+        self._enqueue_user_message(message, token, context_json, [])
+
+    def SendMessageWithImages(self, message: str, token: str, context_json: str, images_json: str) -> None:
+        """Queue a user message with attached images for streaming."""
+        images: list[str] = []
+        try:
+            raw = json.loads(images_json) if images_json else []
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, str) and item.strip():
+                        images.append(item.strip())
+        except json.JSONDecodeError:
+            images = []
+        self._enqueue_user_message(message, token, context_json, images)
+
+    @staticmethod
+    def _image_content_part(image: str) -> dict | None:
+        if not isinstance(image, str):
+            return None
+        value = image.strip()
+        if not value:
+            return None
+        if value.startswith("data:image/"):
+            url = value
+        elif value.startswith(("http://", "https://")):
+            url = value
+        else:
+            path = Path(os.path.expanduser(value))
+            if not path.is_file():
+                return None
+            try:
+                data = path.read_bytes()
+            except OSError:
+                return None
+            media = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+                ".gif": "image/gif",
+            }.get(path.suffix.lower(), "image/png")
+            url = f"data:{media};base64,{base64.b64encode(data).decode('ascii')}"
+        return {"type": "image_url", "image_url": {"url": url}}
+
+    @classmethod
+    def _message_content_for_model(cls, text: str, images: list[str] | None = None) -> str | list[dict]:
+        parts: list[dict] = []
+        text = (text or "").strip()
+        if text:
+            parts.append({"type": "text", "text": text})
+        for img in images or []:
+            part = cls._image_content_part(img)
+            if part:
+                parts.append(part)
+        if not parts:
+            return ""
+        if len(parts) == 1 and parts[0].get("type") == "text":
+            return str(parts[0].get("text", ""))
+        if not any(p.get("type") == "text" for p in parts):
+            parts.insert(0, {"type": "text", "text": "Please look at the attached image(s)."})
+        return parts
+
+    def _history_content_for_storage(self, text: str, images: list[str] | None = None) -> str:
+        text = (text or "").strip()
+        saved_paths: list[str] = []
+        for i, img in enumerate(images or [], start=1):
+            saved = self._save_image_data_uri(img, prefix=f"user-{i}")
+            if saved:
+                saved_paths.append(saved)
+            elif isinstance(img, str) and img.startswith(("http://", "https://")):
+                saved_paths.append(img.strip())
+        if not saved_paths:
+            return text
+        lines = [text] if text else ["[User sent image(s)]"]
+        for p in saved_paths:
+            lines.append(f"[image: {p}]")
+        return "\n".join(lines).strip()
+
+    @classmethod
+    def _extract_history_image_paths(cls, content) -> list[str]:
+        paths: list[str] = []
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "image_url":
+                    continue
+                url = ((part.get("image_url") or {}).get("url") or "").strip()
+                if url.startswith("data:image/"):
+                    # Data URIs are not rehydrated from old history; keep text only.
+                    continue
+                if url:
+                    paths.append(url)
+            return paths
+        if not isinstance(content, str):
+            return paths
+        for line in content.splitlines():
+            m = re.match(r"^\[image:\s*(.+)\]\s*$", line.strip(), re.IGNORECASE)
+            if m:
+                paths.append(m.group(1).strip())
+        return paths
+
+    @classmethod
+    def _history_content_to_model(cls, content) -> str | list[dict]:
+        if isinstance(content, list):
+            return content
+        if not isinstance(content, str):
+            return str(content)
+        paths = cls._extract_history_image_paths(content)
+        if not paths:
+            return content
+        text = "\n".join(
+            line for line in content.splitlines()
+            if not re.match(r"^\[image:\s*(.+)\]\s*$", line.strip(), re.IGNORECASE)
+        ).strip()
+        return cls._message_content_for_model(text, paths)
+
+    @staticmethod
+    def _content_to_text(content) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    parts.append(str(part.get("text", "")))
+                elif part.get("type") == "image_url":
+                    url = str(((part.get("image_url") or {}).get("url") or "")).strip()
+                    if url and not url.startswith("data:"):
+                        parts.append(f"[image: {url}]")
+                    else:
+                        parts.append("[image]")
+            return "\n".join(p for p in parts if p).strip()
+        return str(content)
+
+    def _enqueue_user_message(self, message: str, token: str, context_json: str, images: list[str]) -> None:
+        """Queue a user message (optionally multimodal) for streaming."""
         with self._lock:
             now = time.monotonic()
             self._last_user_time = now
@@ -1509,26 +1686,30 @@ class BubbleDaemon:
         except json.JSONDecodeError:
             context = {}
 
-        # Gather telemetry BEFORE acquiring the lock — _estimate_tokens also
-        # acquires self._lock and threading.Lock is not reentrant.
         tel = self._gather_telemetry()
         hardware_state = self._format_hardware_state(context, tel)
 
+        user_text_for_prompt = (message or "").strip()
+        if images and not user_text_for_prompt:
+            user_text_for_prompt = "What do you see in this image?"
+
         with self._lock:
-            self._history.append({"role": "user", "content": message})
-            # Build snapshot: inject system prompt + live context at the front
-            # without storing either in _history so ClearHistory stays clean.
+            stored_user = self._history_content_for_storage(message, images)
+            self._history.append({"role": "user", "content": stored_user})
             snapshot: list[dict] = []
-            system_content = self._build_system_content(context, tel, message)
-            # Always non-empty (memory protocol is always appended).
+            system_content = self._build_system_content(context, tel, user_text_for_prompt)
             snapshot.append({"role": "system", "content": system_content})
-            snapshot.extend(self._history)
+            for msg in self._history:
+                snapshot.append({
+                    "role": msg.get("role", ""),
+                    "content": self._history_content_to_model(msg.get("content", "")),
+                })
 
         self._save_history()
 
         threading.Thread(
             target=self._stream_thread,
-            args=(token, snapshot, message, hardware_state),
+            args=(token, snapshot, stored_user, hardware_state),
             daemon=True,
         ).start()
 
@@ -1933,7 +2114,11 @@ class BubbleDaemon:
             "     unless there is a clear reason to make a sharp change.\n"
             "  2) Wait for user agreement state to become approved in the pending self revision block.\n"
             "  3) When approved, commit the exact pending draft with [[BUBBLE:system:commit]].\n"
-            "The commit step is required before _self_prompt actually changes."
+            "The commit step is required before _self_prompt actually changes.\n"
+            "Image protocol:\n"
+            "  If the user attaches image(s), they are part of the conversation — look at them naturally.\n"
+            "  To create and show an image to the user: [[BUBBLE:draw:a detailed image prompt]]\n"
+            "  The draw command is executed after your response; keep any surrounding text natural."
         )
         return "\n\n".join(parts)
 
@@ -1962,12 +2147,14 @@ class BubbleDaemon:
         return ok
 
     def _image_gen_available(self) -> bool:
-        """Check if image generation is available on the image port."""
+        """Check if image generation is available on the configured endpoint."""
         if self._images_enabled == "off":
             return False
         if self._images_enabled == "on":
             return True
-        # auto mode: probe /v1/models on image port
+        # auto mode: probe /v1/models on the image endpoint. Accept any explicit
+        # image model or common flux imagegen IDs; OpenFlowLM may expose them on
+        # the same port as chat/embeddings.
         now = time.monotonic()
         if now - self._image_gen_check_mono < 15.0:
             return self._image_gen_available_cached
@@ -1977,7 +2164,18 @@ class BubbleDaemon:
                 f"http://127.0.0.1:{self._image_port}/v1/models",
                 timeout=1.2,
             )
-            ok = r.ok and any("flux" in m.get("id", "").lower() for m in r.json().get("data", []) if isinstance(m, dict))
+            if r.ok:
+                models = r.json().get("data", [])
+                for m in models if isinstance(models, list) else []:
+                    mid = str(m.get("id", "")).lower() if isinstance(m, dict) else ""
+                    if not mid:
+                        continue
+                    if self._image_model and mid == self._image_model.lower():
+                        ok = True
+                        break
+                    if "flux" in mid or "image" in mid:
+                        ok = True
+                        break
         except Exception:
             ok = False
         self._image_gen_available_cached = ok
@@ -1985,12 +2183,16 @@ class BubbleDaemon:
         return ok
 
     def _generate_image(self, prompt: str) -> str | None:
-        """Generate an image from a prompt using the flux2-klein image port.
+        """Generate an image from a prompt using the configured image endpoint.
 
-        Returns the base64-encoded PNG data URI, or None on failure.
+        Returns a base64-encoded PNG data URI, or None on failure.
         """
         if not self._image_gen_available():
-            log.debug("Image generation not available (images_enabled=%s, port=%d)", self._images_enabled, self._image_port)
+            log.debug(
+                "Image generation not available (images_enabled=%s, port=%d)",
+                self._images_enabled,
+                self._image_port,
+            )
             return None
 
         model = self._image_model or "flux.2-klein:4b"
@@ -2008,11 +2210,14 @@ class BubbleDaemon:
             resp = self._post_with_retry(url, payload, timeout=(10, 300))
             resp.raise_for_status()
             data = resp.json()
-            b64 = data.get("data", [{}])[0].get("b64_json")
+            items = data.get("data", []) if isinstance(data, dict) else []
+            first = items[0] if items and isinstance(items[0], dict) else {}
+            b64 = first.get("b64_json")
+            if not b64 and first.get("url", "").startswith("data:image/"):
+                return str(first["url"])
             if not b64:
                 log.warning("Image generation returned no b64_json data")
                 return None
-            # Return as data URI
             return f"data:image/png;base64,{b64}"
         except Exception as exc:
             log.warning("Image generation failed: %s", exc)
@@ -2101,6 +2306,40 @@ class BubbleDaemon:
         finally:
             with self._lock:
                 self._avatar_gen = False
+
+    def _save_image_data_uri(self, data_uri: str, prefix: str = "image") -> str | None:
+        """Persist a data:image/*;base64 URI to disk and return the file path."""
+        if not isinstance(data_uri, str) or not data_uri.startswith("data:image/"):
+            return None
+        try:
+            header, b64_data = data_uri.split(",", 1)
+        except ValueError:
+            return None
+        media = header[5:].split(";", 1)[0].strip().lower()
+        ext = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }.get(media, ".png")
+        try:
+            img_bytes = base64.b64decode(b64_data, validate=False)
+        except Exception:
+            return None
+        try:
+            self._image_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+            nonce = f"{time.time_ns() % 1_000_000:06d}"
+            safe_prefix = re.sub(r"[^A-Za-z0-9_-]+", "-", (prefix or "image")).strip("-") or "image"
+            path = self._image_dir / f"{safe_prefix}-{ts}-{nonce}{ext}"
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_bytes(img_bytes)
+            tmp.replace(path)
+            return str(path)
+        except OSError as exc:
+            log.warning("Failed to save image: %s", exc)
+            return None
 
     def _parse_completion_text(self, payload: dict) -> str:
         choices = payload.get("choices", [])
@@ -2244,11 +2483,19 @@ class BubbleDaemon:
             if HISTORY_FILE.exists():
                 data = json.loads(HISTORY_FILE.read_text())
                 if isinstance(data, list):
-                    history = [
-                        {"role": str(m.get("role", "")), "content": str(m.get("content", ""))}
-                        for m in data
-                        if isinstance(m, dict) and m.get("role") in ("user", "assistant")
-                    ]
+                    history = []
+                    for m in data:
+                        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
+                            continue
+                        content = m.get("content", "")
+                        if isinstance(content, str):
+                            norm = content
+                        elif isinstance(content, list):
+                            # Legacy/multimodal storage: keep text + image refs only.
+                            norm = self._content_to_text(content)
+                        else:
+                            norm = str(content)
+                        history.append({"role": str(m.get("role", "")), "content": norm})
                     log.info("History loaded: %d messages", len(history))
                     return history
         except Exception as exc:
@@ -2527,6 +2774,7 @@ class BubbleDaemon:
         # Parse any [[BUBBLE:...]] commands and optional second-voice consult marker.
         with self._lock:
             clean_text, mem_changed = self._parse_memory_commands(answer_text)
+            clean_text, draw_prompts = self._extract_draw_requests(clean_text)
             if second_voice_request is None:
                 clean_text, second_voice_request = self._extract_second_voice_request(clean_text)
             else:
@@ -2553,17 +2801,39 @@ class BubbleDaemon:
                 if revised:
                     with self._lock:
                         clean_text, revised_mem_changed = self._parse_memory_commands(revised)
+                        clean_text, revised_draw_prompts = self._extract_draw_requests(clean_text)
                         clean_text, _ignored_second_request = self._extract_second_voice_request(clean_text)
                         clean_text, revised_sleep_intent = self._extract_sleep_intent(clean_text)
                         clean_text, revised_avatar_request = self._extract_avatar_request(clean_text)
                         mem_changed = mem_changed or revised_mem_changed
+                        if revised_draw_prompts:
+                            draw_prompts.extend(revised_draw_prompts)
                         if sleep_intent is None:
                             sleep_intent = revised_sleep_intent
                         if avatar_request is None:
                             avatar_request = revised_avatar_request
 
+        image_paths: list[str] = []
+        if draw_prompts:
+            self._set_status("chatting", "creating image")
+            for i, prompt in enumerate(draw_prompts, start=1):
+                data_uri = self._generate_image(prompt)
+                if not data_uri:
+                    continue
+                path = self._save_image_data_uri(data_uri, prefix=f"draw-{i}")
+                if path:
+                    image_paths.append(path)
+                    GLib.idle_add(self.StreamImage, token, path, prompt[:160])
+
+        history_content = clean_text
+        if image_paths:
+            lines = [clean_text] if clean_text else ["[Bubble created image(s)]"]
+            for p in image_paths:
+                lines.append(f"[image: {p}]")
+            history_content = "\n".join(lines).strip()
+
         with self._lock:
-            self._history.append({"role": "assistant", "content": clean_text})
+            self._history.append({"role": "assistant", "content": history_content})
             self._trim_history()
             now = time.monotonic()
             self._last_assistant_time = now
@@ -2580,7 +2850,10 @@ class BubbleDaemon:
             GLib.idle_add(self.StreamEdit, token, clean_text)
 
         GLib.idle_add(self.StreamDone, token)
-        log.info("Stream done  token=%s  answer_chars=%d", token[:8], len(clean_text))
+        log.info(
+            "Stream done  token=%s  answer_chars=%d  images=%d",
+            token[:8], len(clean_text), len(image_paths),
+        )
 
         # Avatar generation is slow and optional — run it off the stream path.
         if avatar_request:
@@ -3060,11 +3333,15 @@ class BubbleDaemon:
 
     def _dreamscape_enabled(self) -> bool:
         """Check if dreamscape is enabled (off/on)."""
-        if BUBBLE_DREAMSCAPE_DEFAULT == "off":
-            return False
-        if BUBBLE_DREAMSCAPE_DEFAULT == "on":
-            return True
-        return False
+        return BUBBLE_DREAMSCAPE_DEFAULT == "on"
+
+    def _dreamscape_thread(self) -> None:
+        """Placeholder dreamscape pass.
+
+        The experimental dreamscape renderer is not shipped in this repo yet.
+        Keep this as a safe no-op so enabling the flag cannot crash the daemon.
+        """
+        log.info("Dreamscape requested but no renderer is installed; skipping")
 
     def _consider_nudge(self) -> None:
         with self._lock:
@@ -3528,22 +3805,7 @@ class BubbleDaemon:
             self._embed_text(compacted)
 
             # 6. Record the dream in the timestamped log.
-            dreams_dir = Path.home() / ".local" / "share" / "bubble" / "dreams"
-            dreams_dir.mkdir(parents=True, exist_ok=True)
-            ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-            image_path = None
-            if image_data_uri:
-                # Save the PNG to disk
-                try:
-                    b64_data = image_data_uri.split(",", 1)[1]
-                    img_bytes = base64.b64decode(b64_data)
-                    out = dreams_dir / f"{ts}.png"
-                    tmp = out.with_suffix(".tmp")
-                    tmp.write_bytes(img_bytes)
-                    tmp.replace(out)
-                    image_path = str(out)
-                except Exception as exc:
-                    log.warning("Failed to save dream image to disk: %s", exc)
+            image_path = self._save_image_data_uri(image_data_uri, prefix="dream") if image_data_uri else None
 
             self._append_dream_log({
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
@@ -3553,6 +3815,7 @@ class BubbleDaemon:
                 "dropped_chars": len(dropped),
                 "compacted_context": compacted,
                 "dropped_summary": dropped,
+                "image_path": image_path,
                 "image_data_uri": image_data_uri,  # b64 data URI of generated dream image
                 "dream_experience": None,  # filled in later if occupant reflects
             })
