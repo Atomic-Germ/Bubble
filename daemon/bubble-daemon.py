@@ -18,6 +18,8 @@ import base64
 import hashlib
 import base64
 import shutil
+import subprocess
+import tempfile
 import threading
 import logging
 from collections import deque
@@ -87,8 +89,11 @@ DEFAULT_SECOND_VOICE_PROMPT = (
 DREAM_SUMMARY_TARGET_TOKENS = 4096
 
 # Image generation config (following existing conventions)
-# Default to main serve port; OpenFlowLM can serve imagegen on the same endpoint.
-BUBBLE_IMAGE_PORT_DEFAULT = 0  # 0 = use main daemon port
+# Images are generated on demand by the `oflm image` CLI, so no image model
+# needs to stay loaded on the chat endpoint between requests.
+BUBBLE_OFLM_BIN_DEFAULT = "oflm"
+BUBBLE_IMAGE_MODEL_DEFAULT = "flux2-klein:4b"
+BUBBLE_IMAGE_TIMEOUT_DEFAULT = 600  # seconds; loading + running the image model is slow
 BUBBLE_IMAGES_ENABLED_OFF_AUTO_ON = "auto"  # off/auto/on
 BUBBLE_DREAM_IMAGES_DEFAULT = "off"  # only enabled when occupant is vision model
 DREAM_SUMMARY_MAX_CHARS = 40000          # generous cap (~10k tokens), not a target
@@ -443,19 +448,24 @@ class BubbleDaemon:
         )
         self._second_voice_check_mono = 0.0
         self._second_voice_available_cached = False
-        # Image generation config
-        self._image_port = self._get_int_env("BUBBLE_IMAGE_PORT", BUBBLE_IMAGE_PORT_DEFAULT, 0, 65535)
-        if self._image_port == 0:
-            self._image_port = self._port
+        # Image generation config: shell out to the oflm CLI on demand.
+        self._oflm_bin = os.environ.get("BUBBLE_OFLM_BIN", BUBBLE_OFLM_BIN_DEFAULT).strip() or BUBBLE_OFLM_BIN_DEFAULT
         self._images_enabled = os.environ.get("BUBBLE_IMAGES_ENABLED", BUBBLE_IMAGES_ENABLED_OFF_AUTO_ON).strip().lower()
         if self._images_enabled not in {"auto", "on", "off"}:
             self._images_enabled = "auto"
         self._image_model = os.environ.get("BUBBLE_IMAGE_MODEL", "").strip() or None
+        self._image_timeout = self._get_int_env(
+            "BUBBLE_IMAGE_TIMEOUT",
+            BUBBLE_IMAGE_TIMEOUT_DEFAULT,
+            30,
+            7200,
+        )
         self._dream_images = os.environ.get("BUBBLE_DREAM_IMAGES", BUBBLE_DREAM_IMAGES_DEFAULT).strip().lower()
         if self._dream_images not in {"auto", "on", "off"}:
             self._dream_images = "off"
         self._image_gen_check_mono = 0.0  # for _image_gen_available caching
         self._image_gen_available_cached = False
+        self._image_gen_lock = threading.Lock()  # serialize oflm image invocations
         self._image_dir = Path.home() / ".local" / "share" / "bubble" / "images"
         self._avatar_gen = False  # guards against concurrent avatar generation
         self._dreamscapes_ran_today = False  # once per day
@@ -2147,81 +2157,74 @@ class BubbleDaemon:
         return ok
 
     def _image_gen_available(self) -> bool:
-        """Check if image generation is available on the configured endpoint."""
+        """Check whether the oflm CLI is available for image generation."""
         if self._images_enabled == "off":
             return False
-        if self._images_enabled == "on":
-            return True
-        # auto mode: probe /v1/models on the image endpoint. Accept any explicit
-        # image model or common flux imagegen IDs; OpenFlowLM may expose them on
-        # the same port as chat/embeddings.
         now = time.monotonic()
         if now - self._image_gen_check_mono < 15.0:
             return self._image_gen_available_cached
-        ok = False
-        try:
-            r = requests.get(
-                f"http://127.0.0.1:{self._image_port}/v1/models",
-                timeout=1.2,
-            )
-            if r.ok:
-                models = r.json().get("data", [])
-                for m in models if isinstance(models, list) else []:
-                    mid = str(m.get("id", "")).lower() if isinstance(m, dict) else ""
-                    if not mid:
-                        continue
-                    if self._image_model and mid == self._image_model.lower():
-                        ok = True
-                        break
-                    if "flux" in mid or "image" in mid:
-                        ok = True
-                        break
-        except Exception:
-            ok = False
+        ok = shutil.which(self._oflm_bin) is not None
         self._image_gen_available_cached = ok
         self._image_gen_check_mono = now
         return ok
 
     def _generate_image(self, prompt: str) -> str | None:
-        """Generate an image from a prompt using the configured image endpoint.
+        """Generate an image on demand via the oflm CLI.
 
-        Returns a base64-encoded PNG data URI, or None on failure.
+        Runs `oflm image <model> <prompt> -o <file>` so the image model is only
+        loaded for the request instead of staying resident on the chat
+        endpoint. Returns a base64-encoded PNG data URI, or None on failure.
         """
         if not self._image_gen_available():
             log.debug(
-                "Image generation not available (images_enabled=%s, port=%d)",
+                "Image generation not available (images_enabled=%s, oflm=%s)",
                 self._images_enabled,
-                self._image_port,
+                self._oflm_bin,
             )
             return None
 
-        model = self._image_model or "flux.2-klein:4b"
-        payload = {
-            "model": model,
-            "prompt": prompt,
-            "size": "512x512",
-            "steps": 4,
-            "output_format": "png",
-            "response_format": "b64_json",
-        }
-
-        url = f"http://127.0.0.1:{self._image_port}/v1/images/generations"
-        try:
-            resp = self._post_with_retry(url, payload, timeout=(10, 300))
-            resp.raise_for_status()
-            data = resp.json()
-            items = data.get("data", []) if isinstance(data, dict) else []
-            first = items[0] if items and isinstance(items[0], dict) else {}
-            b64 = first.get("b64_json")
-            if not b64 and first.get("url", "").startswith("data:image/"):
-                return str(first["url"])
-            if not b64:
-                log.warning("Image generation returned no b64_json data")
+        model = self._image_model or BUBBLE_IMAGE_MODEL_DEFAULT
+        with self._image_gen_lock:
+            out_path = None
+            try:
+                self._image_dir.mkdir(parents=True, exist_ok=True)
+                fd, out_path = tempfile.mkstemp(
+                    prefix="oflm-", suffix=".png", dir=str(self._image_dir)
+                )
+                os.close(fd)
+                cmd = [self._oflm_bin, "image", model, prompt, "-o", out_path]
+                log.info("Generating image via oflm (model=%s)", model)
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=self._image_timeout,
+                )
+                if result.returncode != 0:
+                    detail = (result.stderr or result.stdout or "").strip()
+                    log.warning(
+                        "oflm image failed (rc=%d): %s",
+                        result.returncode,
+                        detail[:500],
+                    )
+                    return None
+                img_bytes = Path(out_path).read_bytes()
+                if not img_bytes:
+                    log.warning("oflm image produced no output file")
+                    return None
+                return "data:image/png;base64," + base64.b64encode(img_bytes).decode("ascii")
+            except subprocess.TimeoutExpired:
+                log.warning("oflm image timed out after %ds", self._image_timeout)
                 return None
-            return f"data:image/png;base64,{b64}"
-        except Exception as exc:
-            log.warning("Image generation failed: %s", exc)
-            return None
+            except Exception as exc:
+                log.warning("Image generation failed: %s", exc)
+                return None
+            finally:
+                if out_path:
+                    try:
+                        Path(out_path).unlink()
+                    except OSError:
+                        pass
 
     def _ask_model_avatar_description(self) -> str:
         """Ask the occupant to imagine a physical form (non-streaming)."""
