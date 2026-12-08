@@ -21,6 +21,7 @@ def daemon(tmp_path, monkeypatch):
     """A BubbleDaemon with all file paths pointing at a temp directory."""
     monkeypatch.setenv("BUBBLE_CTX", "8192")
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(bd, "NEEDS_FILE", tmp_path / "needs.json")
     monkeypatch.setattr(bd, "MEMORY_FILE", tmp_path / "memory.json")
     monkeypatch.setattr(bd, "MEMORY_BACKUP_DIR", tmp_path / "memory-backups")
     monkeypatch.setattr(bd, "SCRATCH_FILE", tmp_path / "scratch.json")

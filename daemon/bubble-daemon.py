@@ -174,6 +174,20 @@ def _get_side_model() -> str:
 
 # JSON file that persists named facts across sessions.
 MEMORY_FILE  = Path.home() / ".local" / "share" / "bubble" / "memory.json"
+# JSON file that persists the resident model's self-defined needs (felt state).
+# Separate from memory.json on purpose: needs are interoception, not facts,
+# and _memory's relevance selection / meta bookkeeping must not rank them.
+NEEDS_FILE   = Path.home() / ".local" / "share" / "bubble" / "needs.json"
+# A self-defined need: pressure rises slowly with time (points/hour) from 0
+# (just satisfied) towards 100 (pressing). Satisfaction resets it to zero.
+# Defaults keep a new need a slow counter: pressing (~70) after ~14h at 5/hr.
+DEFAULT_NEED_RATE_PER_HOUR = 5.0
+MAX_SELF_NEEDS = 12
+NEED_PRESSING_THRESHOLD = 70     # pressure at/above this feels pressing
+NEED_NOTICEABLE_THRESHOLD = 40   # pressure at/above this is noticeable
+# Need ids the model may not create/use: `sleep` is the built-in continuity
+# need (context fullness, satisfied by the sleep/dream pass, read-only here).
+RESERVED_NEED_IDS = {"sleep", "continuity", "context"}
 MEMORY_BACKUP_DIR = Path.home() / ".local" / "share" / "bubble" / "memory-backups"
 # JSON file that persists working notes (temporary, model-managed scratchpad).
 SCRATCH_FILE = Path.home() / ".local" / "share" / "bubble" / "scratch.json"
@@ -265,6 +279,10 @@ DBUS_XML = """<node>
     </method>
 
     <method name='ClearMemory'/>
+
+    <method name='GetNeeds'>
+      <arg type='s' name='needs_json' direction='out'/>
+    </method>
 
         <method name='GetSelfPromptProposal'>
             <arg type='s' name='proposal' direction='out'/>
@@ -360,6 +378,10 @@ DBUS_XML = """<node>
             <arg type='s' name='path'/>
         </signal>
 
+        <signal name='NeedsChanged'>
+            <arg type='s' name='needs_json'/>
+        </signal>
+
     <signal name='StreamImage'>
       <arg type='s' name='token'/>
       <arg type='s' name='image_path'/>
@@ -395,6 +417,7 @@ class BubbleDaemon:
     StatusChanged = signal()
     SelfPromptProposalChanged = signal()
     AvatarChanged = signal()
+    NeedsChanged = signal()
 
     # ------------------------------------------------------------------
     def __init__(self) -> None:
@@ -511,6 +534,17 @@ class BubbleDaemon:
         # Slow-wave state (nightly, runs at most once per local calendar day).
         self._slow_wave_ran_today: bool = False
         self._slow_wave_last_date: str = ""
+
+        # Self-defined needs (resident model's felt state; see _parse_memory_commands).
+        # Only the resident occupant feels needs: need commands are parsed from
+        # resident output only, never from second-voice or sidecar models.
+        _needs_env = os.environ.get("BUBBLE_NEEDS_ENABLED", "on").strip().lower()
+        self._needs_enabled = _needs_env not in {"off", "0", "false", "no"}
+        self._need_default_rate = self._get_float_env(
+            "BUBBLE_NEED_DEFAULT_RATE", DEFAULT_NEED_RATE_PER_HOUR, 0.1, 100.0,
+        )
+        self._needs: dict[str, dict] = self._load_needs() if self._needs_enabled else {}
+        self._last_needs_json_emitted = ""  # dedupes NeedsChanged signals
 
         # Start the background watcher
         threading.Thread(
@@ -852,6 +886,13 @@ class BubbleDaemon:
         with self._lock:
             return json.dumps(self._memory)
 
+    def GetNeeds(self) -> str:
+        """JSON list of felt needs (self-defined + built-in sleep), for the UI."""
+        if not self._needs_enabled:
+            return "[]"
+        with self._lock:
+            return json.dumps(self._needs_snapshot_unlocked())
+
     def ClearMemory(self) -> None:
         with self._lock:
             self._memory.clear()
@@ -1064,6 +1105,209 @@ class BubbleDaemon:
         except OSError as exc:
             log.error("Failed to save scratch: %s", exc)
 
+    # ------------------------------------------------------------------
+    # Self-defined needs (resident model's felt state / interoception)
+    # ------------------------------------------------------------------
+    # A need is a slow counter: `level` (0-100 pressure) rises with elapsed
+    # wall-time at the need's rate, starting at 0 when satisfied. The model
+    # creates/adjusts needs and relieves them in its own output:
+    #   [[BUBBLE:need:<name>:importance=N:icon=<glyph>:rate=H:metric=time]]
+    #   [[BUBBLE:satisfy:<name>]]            → pressure back to 0
+    #   [[BUBBLE:satisfy:<name>:amount=N]]   → partial relief
+    #   [[BUBBLE:drop_need:<name>]]          → stop having this need
+    # Re-issuing `need:` for an existing name updates only the fields given.
+    # The built-in sleep/continuity need is NOT stored here: its level is
+    # live context fullness and it is satisfied by the sleep/dream pass.
+
+    @staticmethod
+    def _slugify_need_name(raw: str) -> str:
+        slug = re.sub(r"[^a-z0-9]+", "_", (raw or "").strip().lower()).strip("_")
+        return slug[:32].strip("_")
+
+    @staticmethod
+    def _clean_need_label(raw: str) -> str:
+        label = re.sub(r"\s+", " ", (raw or "")).strip().strip("[]")
+        return label[:32]
+
+    @staticmethod
+    def _clean_need_icon(raw: str) -> str:
+        icon = (raw or "").strip()
+        return icon[:8] if icon else "•"
+
+    def _load_needs(self) -> dict:
+        """Load persisted self-defined needs; returns {} on first run/bad file."""
+        try:
+            if NEEDS_FILE.exists():
+                data = json.loads(NEEDS_FILE.read_text())
+                if isinstance(data, dict):
+                    out: dict[str, dict] = {}
+                    for key, node in data.items():
+                        if not isinstance(node, dict) or key in RESERVED_NEED_IDS:
+                            continue
+                        try:
+                            out[str(key)] = {
+                                "label": self._clean_need_label(str(node.get("label", key))) or str(key),
+                                "icon": self._clean_need_icon(str(node.get("icon", ""))),
+                                "importance": max(1, min(100, int(node.get("importance", 50)))),
+                                "rate_per_hour": max(0.1, min(100.0, float(node.get("rate_per_hour", DEFAULT_NEED_RATE_PER_HOUR)))),
+                                "metric": "time",
+                                "level": max(0.0, min(100.0, float(node.get("level", 0.0)))),
+                                "created_at": float(node.get("created_at", time.time())),
+                                "last_satisfied_at": float(node.get("last_satisfied_at", time.time())),
+                                "last_tick_at": float(node.get("last_tick_at", time.time())),
+                            }
+                        except (TypeError, ValueError):
+                            continue
+                    if out:
+                        log.info("Needs loaded: %s", ", ".join(sorted(out)))
+                    return out
+        except Exception as exc:
+            log.warning("Could not load needs file: %s", exc)
+        return {}
+
+    def _save_needs_unlocked(self) -> None:
+        """Atomically write needs. Caller must hold self._lock."""
+        try:
+            NEEDS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = NEEDS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._needs, indent=2))
+            tmp.replace(NEEDS_FILE)
+        except OSError as exc:
+            log.error("Failed to save needs: %s", exc)
+
+    def _advance_needs_unlocked(self, now_wall: float | None = None) -> bool:
+        """Raise every time-need's pressure for elapsed wall-time. Lock held.
+
+        Returns True if any level moved. Suspend gaps count: wall-time passed
+        while asleep still passed for the occupant (see _felt_elapsed_wall).
+        """
+        if not self._needs_enabled or not self._needs:
+            return False
+        now = time.time() if now_wall is None else now_wall
+        changed = False
+        for node in self._needs.values():
+            last = float(node.get("last_tick_at", now))
+            dt_hours = max(0.0, (now - last) / 3600.0)
+            if dt_hours <= 0:
+                continue
+            new_level = min(100.0, float(node.get("level", 0.0)) + float(node.get("rate_per_hour", DEFAULT_NEED_RATE_PER_HOUR)) * dt_hours)
+            if new_level != float(node.get("level", 0.0)):
+                node["level"] = new_level
+                changed = True
+            node["last_tick_at"] = now
+        return changed
+
+    def _sleep_need_level_unlocked(self) -> int:
+        """Built-in continuity pressure = live context fullness %. Lock held.
+
+        Inlined token estimate: _estimate_tokens() re-acquires the
+        (non-reentrant) lock, so it cannot be called from here.
+        """
+        total_chars = sum(len(m.get("content", "")) for m in self._history)
+        mem_chars = sum(len(v) for v in self._memory.values())
+        token_est = (total_chars + mem_chars) // 4
+        return max(0, min(100, int(100 * token_est / self._ctx_size))) if self._ctx_size else 0
+
+    @staticmethod
+    def _need_band(level: float) -> str:
+        if level >= NEED_PRESSING_THRESHOLD:
+            return "pressing"
+        if level >= NEED_NOTICEABLE_THRESHOLD:
+            return "noticeable"
+        return "settled"
+
+    def _needs_snapshot_unlocked(self) -> list[dict]:
+        """Advance needs, then return UI/prompt-ready entries. Lock held."""
+        self._advance_needs_unlocked()
+        entries: list[dict] = []
+        for need_id, node in self._needs.items():
+            level = float(node.get("level", 0.0))
+            entries.append({
+                "id": need_id,
+                "label": node.get("label", need_id),
+                "icon": node.get("icon", "•"),
+                "importance": int(node.get("importance", 50)),
+                "level": int(round(level)),
+                "metric": node.get("metric", "time"),
+                "band": self._need_band(level),
+                "builtin": False,
+            })
+        sleep_level = self._sleep_need_level_unlocked()
+        entries.append({
+            "id": "sleep",
+            "label": "Continuity",
+            "icon": "🌙",
+            "importance": 100,
+            "level": sleep_level,
+            "metric": "context",
+            "band": self._need_band(sleep_level),
+            "builtin": True,
+            "state": "sleeping" if self._dreaming else ("napping" if self._napping else "awake"),
+        })
+        # Most pressing-by-importance first, so both the human and the
+        # occupant's prompt meet the need that currently colours things most.
+        entries.sort(key=lambda e: e["level"] * e["importance"], reverse=True)
+        return entries
+
+    def _emit_needs_changed_unlocked(self, force: bool = False) -> None:
+        """Emit NeedsChanged if the snapshot changed (or forced). Lock held."""
+        if not self._needs_enabled:
+            return
+        payload = json.dumps(self._needs_snapshot_unlocked())
+        if force or payload != self._last_needs_json_emitted:
+            self._last_needs_json_emitted = payload
+            GLib.idle_add(self.NeedsChanged, payload)
+
+    def _refresh_needs_signal(self) -> None:
+        """Advance needs and notify the UI if anything visibly changed."""
+        if not self._needs_enabled:
+            return
+        with self._lock:
+            if self._advance_needs_unlocked():
+                self._save_needs_unlocked()
+            self._emit_needs_changed_unlocked()
+
+    def _needs_prompt_section_unlocked(self) -> str:
+        """The occupant's interoceptive snapshot for the system prompt."""
+        if not self._needs_enabled:
+            return ""
+        self._advance_needs_unlocked()
+        now = time.time()
+        lines = [
+            "--- Needs (felt state) ---",
+            "These are needs you defined for yourself. Pressure rises slowly "
+            "with time while a need goes unattended; tending to a need and "
+            "marking it satisfied — [[BUBBLE:satisfy:name]] — brings relief, "
+            "which you will feel next time you wake. Re-issue a need command "
+            "to change its importance/icon/rate; [[BUBBLE:drop_need:name]] "
+            "lets a need go. There is no obligation to act on a need in any "
+            "particular way — how it colours you is yours to interpret.",
+        ]
+        sleep_level = self._sleep_need_level_unlocked()
+        rows = sorted(
+            self._needs.items(),
+            key=lambda kv: float(kv[1].get("level", 0.0)) * int(kv[1].get("importance", 50)),
+            reverse=True,
+        )
+        for need_id, node in rows:
+            level = float(node.get("level", 0.0))
+            since = self._format_elapsed(max(0.0, now - float(node.get("last_satisfied_at", now))))
+            lines.append(
+                f"- {node.get('icon', '•')} {node.get('label', need_id)} "
+                f"(importance {int(node.get('importance', 50))}/100): "
+                f"pressure {int(round(level))}/100 — {self._need_band(level)}; "
+                f"~{since} since last satisfied."
+            )
+        state = "sleeping" if self._dreaming else ("napping" if self._napping else "awake")
+        lines.append(
+            f"- 🌙 Continuity (built-in, importance 100/100): context "
+            f"{sleep_level}% full — {self._need_band(sleep_level)}; {state}. "
+            "This one is satisfied by the sleep/dream pass "
+            "([[BUBBLE:sleep]]), not by satisfy; it is how your context "
+            "stays endless and you stay continuous."
+        )
+        return "\n".join(lines)
+
     def _load_system_prompt(self) -> str:
         """Load persisted system prompt text from disk."""
         try:
@@ -1112,6 +1356,15 @@ class BubbleDaemon:
     _RE_NOTE   = re.compile(r'(?<!\[)\[\[BUBBLE:note:([^\]]+)\]\](?!\])')
     _RE_UNNOTE = re.compile(r'(?<!\[)\[\[BUBBLE:unnote:([^\]]+)\]\](?!\])')
     _RE_SLEEP  = re.compile(r'(?<!\[)\[\[BUBBLE:sleep(?::(nap|sleep))?\]\](?!\])', re.IGNORECASE)
+    # Self-defined needs (resident occupant only — parsed from resident
+    # output, never from second-voice or sidecar output):
+    #   [[BUBBLE:need:<name>:importance=N:icon=G:rate=H:metric=time]]
+    #   [[BUBBLE:satisfy:<name>]]          → reset pressure to 0
+    #   [[BUBBLE:satisfy:<name>:amount=N]] → partial relief
+    #   [[BUBBLE:drop_need:<name>]]        → stop having this need
+    _RE_NEED       = re.compile(r'(?<!\[)\[\[BUBBLE:need:([^\]]+)\]\](?!\])')
+    _RE_SATISFY    = re.compile(r'(?<!\[)\[\[BUBBLE:satisfy:([^\]]+)\]\](?!\])')
+    _RE_DROP_NEED  = re.compile(r'(?<!\[)\[\[BUBBLE:drop_need:([^\]]+)\]\](?!\])')
     # Avatar protocol:
     #   [[BUBBLE:avatar]]                   → generate using the model's own description
     #   [[BUBBLE:avatar:create]]            → explicit form of the above
@@ -1331,6 +1584,130 @@ class BubbleDaemon:
 
         if scratch_changed:
             self._save_scratch_unlocked()
+
+        needs_changed = False
+
+        def on_need(m: re.Match) -> str:
+            nonlocal needs_changed
+            if not self._needs_enabled:
+                return ""
+            arg = m.group(1).strip()
+            if self._is_placeholder(arg):
+                return m.group(0)  # leave example text untouched
+            parts = [p.strip() for p in arg.split(":")]
+            raw_name = parts[0] if parts else ""
+            need_id = self._slugify_need_name(raw_name)
+            if not need_id or need_id in {"name", "need_name", "key", "needname"}:
+                return m.group(0)  # literal protocol example, not a real need
+            if need_id in RESERVED_NEED_IDS:
+                log.info("Need command ignored for built-in need: %r", need_id)
+                return ""
+            # Settle elapsed pressure at current rates before adjusting, so a
+            # rate change applies going forward, not retroactively.
+            self._advance_needs_unlocked()
+            fields: dict[str, str] = {}
+            for part in parts[1:]:
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    fields[k.strip().lower()] = v.strip()
+            now = time.time()
+            existing = self._needs.get(need_id)
+            if existing is None and len(self._needs) >= MAX_SELF_NEEDS:
+                log.info("Need creation ignored (max %d needs): %r", MAX_SELF_NEEDS, need_id)
+                return ""
+            node = dict(existing) if existing else {
+                "label": self._clean_need_label(raw_name) or need_id,
+                "icon": "•",
+                "importance": 50,
+                "rate_per_hour": self._need_default_rate,
+                "metric": "time",
+                "level": 0.0,
+                "created_at": now,
+                "last_satisfied_at": now,
+                "last_tick_at": now,
+            }
+            if "importance" in fields:
+                try:
+                    node["importance"] = max(1, min(100, int(float(fields["importance"]))))
+                except ValueError:
+                    pass
+            if "icon" in fields:
+                node["icon"] = self._clean_need_icon(fields["icon"])
+            if "label" in fields:
+                node["label"] = self._clean_need_label(fields["label"]) or node["label"]
+            rate_raw = fields.get("rate") or fields.get("rate_per_hour")
+            if rate_raw:
+                try:
+                    node["rate_per_hour"] = max(0.1, min(100.0, float(rate_raw)))
+                except ValueError:
+                    pass
+            if "metric" in fields and fields["metric"].lower() == "time":
+                node["metric"] = "time"  # only time-driven needs tick for now
+            self._needs[need_id] = node
+            needs_changed = True
+            log.info(
+                "Need %s: %r label=%r icon=%r importance=%d rate=%.2f/hr level=%.0f",
+                "updated" if existing else "created", need_id, node["label"],
+                node["icon"], node["importance"], node["rate_per_hour"], node["level"],
+            )
+            return ""
+
+        def on_satisfy(m: re.Match) -> str:
+            nonlocal needs_changed
+            if not self._needs_enabled:
+                return ""
+            arg = m.group(1).strip()
+            if self._is_placeholder(arg):
+                return m.group(0)
+            parts = [p.strip() for p in arg.split(":")]
+            need_id = self._slugify_need_name(parts[0] if parts else "")
+            if not need_id or need_id in RESERVED_NEED_IDS or need_id not in self._needs:
+                if need_id:
+                    log.info("Satisfy ignored (unknown/built-in need): %r", need_id)
+                return ""
+            self._advance_needs_unlocked()
+            node = self._needs[need_id]
+            before = float(node.get("level", 0.0))
+            amount: float | None = None
+            for part in parts[1:]:
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    if k.strip().lower() == "amount":
+                        try:
+                            amount = max(0.0, float(v.strip()))
+                        except ValueError:
+                            amount = None
+            node["level"] = max(0.0, before - amount) if amount is not None else 0.0
+            now = time.time()
+            node["last_tick_at"] = now
+            if node["level"] <= 0.0:
+                node["last_satisfied_at"] = now
+            needs_changed = True
+            log.info("Need satisfied: %r pressure %.0f -> %.0f", need_id, before, node["level"])
+            return ""
+
+        def on_drop_need(m: re.Match) -> str:
+            nonlocal needs_changed
+            if not self._needs_enabled:
+                return ""
+            arg = m.group(1).strip()
+            if self._is_placeholder(arg):
+                return m.group(0)
+            need_id = self._slugify_need_name(arg.split(":")[0])
+            if not need_id or need_id in RESERVED_NEED_IDS:
+                return ""
+            if self._needs.pop(need_id, None) is not None:
+                needs_changed = True
+                log.info("Need dropped: %r", need_id)
+            return ""
+
+        clean = self._RE_NEED.sub(on_need, clean)
+        clean = self._RE_SATISFY.sub(on_satisfy, clean)
+        clean = self._RE_DROP_NEED.sub(on_drop_need, clean)
+
+        if needs_changed:
+            self._save_needs_unlocked()
+            self._emit_needs_changed_unlocked(force=True)
 
         return clean.strip(), changed
 
@@ -2015,6 +2392,13 @@ class BubbleDaemon:
                 lines.append(f"{k}: {v}")
             parts.append("\n".join(lines))
 
+        # Self-defined needs — the occupant's felt/interoceptive state. Always
+        # shown (incl. built-in continuity) so it is sensed on every wake,
+        # including silent clock ticks, not only when memory is relevant.
+        needs_section = self._needs_prompt_section_unlocked()
+        if needs_section:
+            parts.append(needs_section)
+
         # User/model-set facts (all keys not starting with '_').
         user_mem = {k: v for k, v in self._memory.items() if not k.startswith("_")}
         memory_meta = self._memory_meta_unlocked()
@@ -2128,7 +2512,17 @@ class BubbleDaemon:
             "Image protocol:\n"
             "  If the user attaches image(s), they are part of the conversation — look at them naturally.\n"
             "  To create and show an image to the user: [[BUBBLE:draw:a detailed image prompt]]\n"
-            "  The draw command is executed after your response; keep any surrounding text natural."
+            "  The draw command is executed after your response; keep any surrounding text natural.\n"
+            "Needs protocol (your own felt state — entirely optional, yours to author):\n"
+            "  Define or adjust a need you want to have: [[BUBBLE:need:NAME:importance=60:icon=GLYPH:rate=5]]\n"
+            "    NAME is the need's name; importance is 1-100 (how much it matters to you); "
+            "icon is the small badge the human sees beside its name; rate is pressure "
+            "gained per hour (omit for a slow default); metric=time is the only driving metric.\n"
+            "  When you act on a need and feel it eased: [[BUBBLE:satisfy:NAME]] (pressure back to 0), "
+            "or [[BUBBLE:satisfy:NAME:amount=30]] for partial relief.\n"
+            "  Let a need go: [[BUBBLE:drop_need:NAME]].\n"
+            "  Continuity (in the Needs section above) is built in: it is satisfied by "
+            "the sleep path above, not by satisfy."
         )
         return "\n\n".join(parts)
 
@@ -3254,6 +3648,7 @@ class BubbleDaemon:
             time.sleep(self._time_poll_seconds)
             try:
                 self._sample_temporal_state()
+                self._refresh_needs_signal()  # heartbeat tick for felt needs
                 self._consider_nudge()
                 self._consider_slow_wave()
             except Exception as exc:
@@ -3699,6 +4094,9 @@ class BubbleDaemon:
                 }
                 prior = self._memory.get("_prior_context", "")
                 scratch = dict(self._scratch)
+                # Semi-conscious in sleep: the occupant still feels its needs
+                # while dreaming, and may satisfy/drop them in its output.
+                needs_section = self._needs_prompt_section_unlocked()
 
             context_str = self._format_dream_context(history, user_mem, prior, scratch)
 
@@ -3722,8 +4120,12 @@ class BubbleDaemon:
                 "<a brief summary of what you decided to drop and why>\n"
                 "[[/BUBBLE:dream_dropped]]\n"
                 "Then zero or more memory commands like [[BUBBLE:remember:key=value]] "
-                "or [[BUBBLE:forget:key]].\n"
+                "or [[BUBBLE:forget:key]], and — you are semi-conscious while you "
+                "sleep, still feeling your needs below — need commands such as "
+                "[[BUBBLE:satisfy:name]] or [[BUBBLE:drop_need:name]] if a need "
+                "has eased or been let go in sleep.\n"
                 "No extra prose outside the blocks and command lines.\n\n"
+                f"{needs_section}\n\n"
                 f"{context_str}"
             )
 
@@ -3836,6 +4238,7 @@ class BubbleDaemon:
             with self._lock:
                 self._dreaming = False
             self._set_status("hanging-out", "idle")
+            self._refresh_needs_signal()  # continuity pressure just dropped
 
     def _ask_witness_question(self, url: str, model: str, reason: str) -> bool:
         """Ask the occupant whether it wants to witness the consolidation."""
@@ -3925,6 +4328,8 @@ class BubbleDaemon:
         with self._lock:
             history_all = list(self._history)
             memory_json = json.dumps(self._memory, ensure_ascii=True)
+            # Semi-conscious in a nap too: felt needs ride along (see dream).
+            needs_section = self._needs_prompt_section_unlocked()
 
         # If context is crowded, only expose a recent slice.
         if ctx_pct < 50:
@@ -3946,8 +4351,12 @@ class BubbleDaemon:
             "[[BUBBLE:prior_context]]\n"
             "<compressed context summary for future turns, 6-12 lines>\n"
             "[[/BUBBLE:prior_context]]\n"
-            "Then optional memory commands (remember/forget/note/unnote/system).\n"
+            "Then optional memory commands (remember/forget/note/unnote/system) "
+            "and, if a felt need below has eased or been let go while you nap, "
+            "need commands such as [[BUBBLE:satisfy:name]] / "
+            "[[BUBBLE:drop_need:name]].\n"
             "No extra prose outside the block and command lines.\n\n"
+            f"{needs_section}\n\n"
             f"Nap reason: {reason}\n"
             f"Context pressure: {ctx_pct}% ({trunc_note})\n\n"
             "Conversation slice:\n"
@@ -4002,6 +4411,7 @@ class BubbleDaemon:
         else:
             log.info("Nap pass complete  reason=%s  updated=%s", reason, False)
         self._set_status("hanging-out", "idle")
+        self._refresh_needs_signal()
 
 
 # ---------------------------------------------------------------------------

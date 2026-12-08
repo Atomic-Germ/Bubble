@@ -51,6 +51,9 @@ const DBUS_IFACE = `<node>
       <arg type='s' name='memory_json' direction='out'/>
     </method>
     <method name='ClearMemory'/>
+    <method name='GetNeeds'>
+      <arg type='s' name='needs_json' direction='out'/>
+    </method>
         <method name='GetSelfPromptProposal'>
             <arg type='s' name='proposal' direction='out'/>
             <arg type='b' name='approved' direction='out'/>
@@ -121,6 +124,9 @@ const DBUS_IFACE = `<node>
         <signal name='AvatarChanged'>
             <arg type='s' name='kind'/>
             <arg type='s' name='path'/>
+        </signal>
+        <signal name='NeedsChanged'>
+            <arg type='s' name='needs_json'/>
         </signal>
         <signal name='SidecarSummaryChanged'>
             <arg type='s' name='summary' direction='in'/>
@@ -206,6 +212,8 @@ export default class BubbleExtension extends Extension {
         this._historyRestored = false;
         this._statusDot = null;
         this._statusPill = null;
+        this._needsBox = null;
+        this._needsBadges = {};
         this._thinkingPulseId = 0;
         this._thinkingPulseOn = false;
         this._pendingImages   = [];
@@ -229,6 +237,8 @@ export default class BubbleExtension extends Extension {
         }
         this._statusDot = null;
         this._statusPill = null;
+        this._needsBox = null;
+        this._needsBadges = {};
         this._modelAvatar = null;
         this._userAvatar = null;
 
@@ -310,6 +320,7 @@ export default class BubbleExtension extends Extension {
                 this._pushNudgeConfig();
                 this._refreshProposalState();
                 this._refreshAvatars();
+                this._refreshNeeds();
                 if (!this._historyRestored) {
                     this._restoreHistory();
                 }
@@ -562,6 +573,11 @@ export default class BubbleExtension extends Extension {
             return;
         }
 
+        if (signalName === 'NeedsChanged') {
+            this._renderNeeds(unpacked[0] ?? '[]');
+            return;
+        }
+
         if (signalName === 'StreamEdit') {
             const cleanText = unpacked[1];
             if (!this._isActiveStreamToken(token)) return;
@@ -802,7 +818,18 @@ export default class BubbleExtension extends Extension {
         inputRow.add_child(this._entry);
         inputRow.add_child(this._sendBtn);
 
+        // Felt-needs badges: one small pill per need the occupant has defined
+        // for itself (plus built-in continuity), coloured by current pressure.
+        // Own row under the header so badges survive the avatar replacing the
+        // status pill, and never squeeze the header buttons.
+        this._needsBox = _boxLayout({
+            style_class: 'bubble-needs',
+            vertical:    false,
+            visible:     false,
+        });
+
         this._window.add_child(header);
+        this._window.add_child(this._needsBox);
         this._window.add_child(this._scrollView);
         this._window.add_child(this._attachmentRow);
         this._window.add_child(inputRow);
@@ -1146,6 +1173,67 @@ export default class BubbleExtension extends Extension {
                 }
             },
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Felt needs (badges)
+    // -----------------------------------------------------------------------
+    _refreshNeeds() {
+        if (!this._proxy) return;
+        this._proxy.call(
+            'GetNeeds',
+            null,
+            Gio.DBusCallFlags.NONE,
+            2000,
+            null,
+            (source, result) => {
+                try {
+                    const [needsJson] = source.call_finish(result).deepUnpack();
+                    this._renderNeeds(needsJson || '[]');
+                } catch (e) {
+                    console.warn(`[Bubble] GetNeeds failed: ${e}`);
+                }
+            },
+        );
+    }
+
+    // Pressure 0 (just satisfied) → green; 100 (pressing) → red, via amber.
+    _needColor(level) {
+        const t = Math.max(0, Math.min(100, Number(level) || 0)) / 100;
+        const r = Math.round(72 + (229 - 72) * t);
+        const g = Math.round(187 - (187 - 101) * t);
+        const b = Math.round(120 - (120 - 101) * t);
+        return `rgb(${r},${g},${b})`;
+    }
+
+    _renderNeeds(needsJson) {
+        if (!this._needsBox) return;
+        let needs = [];
+        try {
+            const parsed = JSON.parse(needsJson || '[]');
+            if (Array.isArray(parsed)) needs = parsed;
+        } catch (_e) {
+            return;
+        }
+        // Rebuild: at most ~13 badges, and needs tick slowly — simplicity wins.
+        for (const child of this._needsBox.get_children())
+            child.destroy();
+        this._needsBadges = {};
+        for (const need of needs) {
+            const id = String(need.id || '');
+            if (!id) continue;
+            const level = Math.max(0, Math.min(100, Number(need.level) || 0));
+            const icon = String(need.icon || '•');
+            const label = String(need.label || id);
+            const badge = new St.Label({
+                style_class: 'bubble-need-badge',
+                text: `${icon} ${label} ${level}%`,
+            });
+            badge.set_style(`color: ${this._needColor(level)};`);
+            this._needsBox.add_child(badge);
+            this._needsBadges[id] = badge;
+        }
+        this._needsBox.visible = needs.length > 0;
     }
 
     _applyAvatarChange(kind, path) {

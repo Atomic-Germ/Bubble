@@ -76,6 +76,9 @@ The daemon parses these from model output after each response:
 | `system` | Self-prompt proposal/commit | `[[BUBBLE:system:propose:...]]` / `[[BUBBLE:system:commit]]` |
 | `sleep` | Request rest | `[[BUBBLE:sleep:nap]]` / `[[BUBBLE:sleep:sleep]]` / `[[BUBBLE:sleep]]` |
 | `avatar` | Create/clear model avatar | `[[BUBBLE:avatar]]` / `[[BUBBLE:avatar:create:description]]` / `[[BUBBLE:avatar:clear]]` |
+| `need` | Create/adjust a self-defined felt need | `[[BUBBLE:need:food:importance=60:icon=🍎:rate=5]]` |
+| `satisfy` | Relieve a need (reset pressure to 0; `:amount=N` partial) | `[[BUBBLE:satisfy:food]]` |
+| `drop_need` | Stop having a need | `[[BUBBLE:drop_need:food]]` |
 | `prior_context` | Synthesized conversation summary | `[[BUBBLE:prior_context]]...[[/BUBBLE:prior_context]]` |
 
 Key regex patterns (daemon, line ~707-738): `_RE_REMEMBER`, `_RE_FORGET`, `_RE_NOTE`, `_RE_UNNOTE`, `_RE_SYSTEM`, `_RE_SLEEP`, `_RE_PRIOR_BLOCK`.
@@ -139,6 +142,8 @@ The model can propose identity revisions:
 | `BUBBLE_EMBED_MAX_TEXT_CHARS` | `1600` | Max text length for embeddings |
 | `BUBBLE_MEMORY_BACKUP_LIMIT` | `50` | Max memory backup files to retain |
 | `BUBBLE_TIME_POLL_SECONDS` | `15` | Temporal sampling interval |
+| `BUBBLE_NEEDS_ENABLED` | `on` | Self-defined needs (`off` disables parser, tick, badges) |
+| `BUBBLE_NEED_DEFAULT_RATE` | `5.0` | Default need pressure gain, points/hour |
 
 ## GSettings keys
 
@@ -170,6 +175,7 @@ The model can propose identity revisions:
 - `GetMemory()` → JSON memory
 - `GetSelfPromptProposal()` → (proposal, approved)
 - `GetAvatars()` → JSON `{model, user}` paths
+- `GetNeeds()` → JSON list of felt needs (self-defined + built-in sleep/continuity)
 - `Ping()` → "pong"
 
 ### State methods
@@ -186,6 +192,7 @@ The model can propose identity revisions:
 - `StatusChanged(state, detail)` — daemon status
 - `SelfPromptProposalChanged(has_pending, approved)` — proposal state
 - `AvatarChanged(kind, path)` — model/user avatar created or cleared
+- `NeedsChanged(needs_json)` — felt-need levels changed (badges in header row)
 
 ## File paths (daemon runtime)
 
@@ -194,6 +201,7 @@ The model can propose identity revisions:
 | `~/.local/share/bubble/memory.json` | Persistent facts |
 | `~/.local/share/bubble/memory-backups/` | Timestamped memory backups |
 | `~/.local/share/bubble/scratch.json` | Working notes (scratchpad) |
+| `~/.local/share/bubble/needs.json` | Self-defined felt needs (pressure, importance, icon, rate) |
 | `~/.local/share/bubble/system_prompt.txt` | Persisted system prompt |
 | `~/.local/share/bubble/avatar-model.png` | Occupant avatar (2x2 chibi grid) |
 | `~/.local/share/bubble/avatar-user.png` | User-selected avatar |
@@ -209,3 +217,4 @@ The model can propose identity revisions:
 6. **Memory protocol parsing happens AFTER the response is complete**: commands are extracted from the full accumulated text, not incrementally.
 7. **Internal memory keys (prefixed `_`) are protected**: model output cannot `forget` them.
 8. **`_prior_context` is auto-managed**: auto-summarization writes it; model cannot read/write it directly.
+9. **Needs are resident-only interoception**: parsed in `_parse_memory_commands` (resident output), ticked by the watcher heartbeat, persisted to `needs.json` (never `_memory`). `sleep`/`continuity`/`context` ids are reserved for the built-in continuity need (live ctx %), satisfied by the sleep pass — `satisfy`/`drop_need` on them are ignored. Relief applies immediately but is *felt* next wake, when the Needs section drops. The occupant is semi-conscious in sleep: the Needs section is injected into dream/nap prompts and `satisfy`/`drop_need` in sleep output are honoured.
