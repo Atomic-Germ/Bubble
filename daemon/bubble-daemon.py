@@ -92,14 +92,14 @@ DREAM_SUMMARY_TARGET_TOKENS = 4096
 # Images are generated on demand by the `oflm image` CLI, so no image model
 # needs to stay loaded on the chat endpoint between requests.
 BUBBLE_OFLM_BIN_DEFAULT = "oflm"
-BUBBLE_IMAGE_MODEL_DEFAULT = "flux2-klein:4b"
-BUBBLE_IMAGE_TIMEOUT_DEFAULT = 600  # seconds; loading + running the image model is slow
+BUBBLE_IMAGE_MODEL_DEFAULT = "flux.2-klein-anime:4b"
+BUBBLE_IMAGE_TIMEOUT_DEFAULT = 6000  # seconds; loading + running the image model is slow
 BUBBLE_IMAGES_ENABLED_OFF_AUTO_ON = "auto"  # off/auto/on
 BUBBLE_DREAM_IMAGES_DEFAULT = "off"  # only enabled when occupant is vision model
-DREAM_SUMMARY_MAX_CHARS = 40000          # generous cap (~10k tokens), not a target
+DREAM_SUMMARY_MAX_CHARS = 4096          # generous cap (~10k tokens), not a target
 DREAM_HISTORY_KEEP = 6                   # recent raw messages kept after a dream
 DREAM_LOG_FILE = Path.home() / ".local" / "share" / "bubble" / "dream-log.json"
-DREAM_LOG_LIMIT = 50
+DREAM_LOG_LIMIT = 500
 
 # Bounded retry for model calls — the backend may be re-loading or restarting.
 RETRY_ATTEMPTS = 4
@@ -107,7 +107,7 @@ RETRY_BASE_DELAY = 5.0
 RETRY_MAX_DELAY = 30.0
 
 # Dreamscape config
-BUBBLE_DREAMSCAPE_DEFAULT = "off"  # off/on; renders nightly embedding map
+BUBBLE_DREAMSCAPE_DEFAULT = "on"  # off/on; renders nightly embedding map
 
 # ── Avatars ────────────────────────────────────────────────────────────────
 # The occupant's avatar is generated in an un-directed way: it describes its
