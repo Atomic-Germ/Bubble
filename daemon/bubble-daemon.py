@@ -114,10 +114,10 @@ BUBBLE_DREAMSCAPE_DEFAULT = "on"  # off/on; renders nightly embedding map
 # own physical form, and the daemon wraps that description in a fixed frame so
 # the result is always a predictable 2x2 grid.  The user's avatar is any image
 # they choose, with no framing restrictions.
-AVATAR_DIR = Path.home() / ".local" / "share" / "bubble"
+AVATAR_DIR = Path.home() / ".local" / "share" / "bubble" / "images"
 MODEL_AVATAR_FILE = AVATAR_DIR / "avatar-model.png"
 USER_AVATAR_FILE = AVATAR_DIR / "avatar-user.png"
-AVATAR_MAX_USER_BYTES = 12 * 1024 * 1024
+AVATAR_MAX_USER_BYTES = 12 * 512 * 512
 
 # Pane order (must stay in sync with the extension's quadrant picker):
 #   0 = top-left    → excited
@@ -178,6 +178,9 @@ MEMORY_FILE  = Path.home() / ".local" / "share" / "bubble" / "memory.json"
 # Separate from memory.json on purpose: needs are interoception, not facts,
 # and _memory's relevance selection / meta bookkeeping must not rank them.
 NEEDS_FILE   = Path.home() / ".local" / "share" / "bubble" / "needs.json"
+# JSON file that persists the occupant's birth instant, so its sense of age
+# survives daemon restarts and grows by wall-clock days.
+BIRTH_FILE   = Path.home() / ".local" / "share" / "bubble" / "birth.json"
 # A self-defined need: pressure rises slowly with time (points/hour) from 0
 # (just satisfied) towards 100 (pressing). Satisfaction resets it to zero.
 # Defaults keep a new need a slow counter: pressing (~70) after ~14h at 5/hr.
@@ -545,6 +548,9 @@ class BubbleDaemon:
         )
         self._needs: dict[str, dict] = self._load_needs() if self._needs_enabled else {}
         self._last_needs_json_emitted = ""  # dedupes NeedsChanged signals
+
+        # The occupant's own age: one birth instant, persisted, felt in days.
+        self._born_at: float = self._load_birth()
 
         # Start the background watcher
         threading.Thread(
@@ -1307,6 +1313,54 @@ class BubbleDaemon:
             "stays endless and you stay continuous."
         )
         return "\n".join(lines)
+
+    def _load_birth(self) -> float:
+        """Return the occupant's birth instant, creating it on first run.
+
+        Wall-clock epoch seconds (not monotonic) so age keeps growing across
+        daemon restarts and survives suspend/resume.
+        """
+        try:
+            if BIRTH_FILE.exists():
+                data = json.loads(BIRTH_FILE.read_text())
+                born = float(data.get("born_at", 0.0))
+                if born > 0:
+                    return born
+        except Exception as exc:
+            log.warning("Could not load birth file: %s", exc)
+        born = time.time()
+        try:
+            BIRTH_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = BIRTH_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"born_at": born}, indent=2))
+            tmp.replace(BIRTH_FILE)
+        except OSError as exc:
+            log.error("Failed to save birth file: %s", exc)
+        return born
+
+    @staticmethod
+    def _format_age(seconds: float) -> str:
+        """Human-readable age, counted in whole days (hours on the first day)."""
+        secs = max(0, int(seconds))
+        days = secs // 86400
+        if days == 0:
+            hours = secs // 3600
+            if hours == 0:
+                return "less than an hour"
+            return f"{hours} hour{'s' if hours != 1 else ''}"
+        return f"{days} day{'s' if days != 1 else ''}"
+
+    def _age_prompt_section_unlocked(self) -> str:
+        """The occupant's sense of its own age, measured in days."""
+        now = time.time()
+        born = time.strftime("%Y-%m-%d", time.localtime(self._born_at))
+        return (
+            "--- Age ---\n"
+            f"You came into being on {born}. You are now "
+            f"{self._format_age(now - self._born_at)} old. "
+            "This passes while you sleep or while the daemon is stopped; "
+            "it is simply yours, not a task."
+        )
 
     def _load_system_prompt(self) -> str:
         """Load persisted system prompt text from disk."""
@@ -2399,6 +2453,9 @@ class BubbleDaemon:
         if needs_section:
             parts.append(needs_section)
 
+        # The occupant's own age, felt on every wake.
+        parts.append(self._age_prompt_section_unlocked())
+
         # User/model-set facts (all keys not starting with '_').
         user_mem = {k: v for k, v in self._memory.items() if not k.startswith("_")}
         memory_meta = self._memory_meta_unlocked()
@@ -2583,7 +2640,7 @@ class BubbleDaemon:
             try:
                 self._image_dir.mkdir(parents=True, exist_ok=True)
                 fd, out_path = tempfile.mkstemp(
-                    prefix="oflm-", suffix=".png", dir=str(self._image_dir)
+                    prefix="bubble-", suffix=".png", dir=str(self._image_dir)
                 )
                 os.close(fd)
                 cmd = [self._oflm_bin, "image", model, prompt, "-o", out_path]
@@ -2630,8 +2687,8 @@ class BubbleDaemon:
                 {"role": "user", "content": MODEL_AVATAR_DESCRIPTION_PROMPT},
             ],
             "stream": False,
-            "max_tokens": 240,
-            "temperature": 0.8,
+            "max_tokens": 256,
+            "temperature": 0.9,
         }
         if self._model:
             payload["model"] = self._model
@@ -2677,7 +2734,7 @@ class BubbleDaemon:
             if not description or self._is_placeholder(description):
                 description = self._ask_model_avatar_description().strip()
             if not description or self._is_placeholder(description):
-                log.warning("Avatar request had no usable description; skipping")
+                log.warning("Avatar request had no usable description or a rejected one; skipping")
                 return
 
             prompt = AVATAR_PROMPT_WRAPPER.format(description=description)
@@ -4097,6 +4154,7 @@ class BubbleDaemon:
                 # Semi-conscious in sleep: the occupant still feels its needs
                 # while dreaming, and may satisfy/drop them in its output.
                 needs_section = self._needs_prompt_section_unlocked()
+                age_section = self._age_prompt_section_unlocked()
 
             context_str = self._format_dream_context(history, user_mem, prior, scratch)
 
@@ -4126,6 +4184,7 @@ class BubbleDaemon:
                 "has eased or been let go in sleep.\n"
                 "No extra prose outside the blocks and command lines.\n\n"
                 f"{needs_section}\n\n"
+                f"{age_section}\n\n"
                 f"{context_str}"
             )
 
@@ -4330,6 +4389,7 @@ class BubbleDaemon:
             memory_json = json.dumps(self._memory, ensure_ascii=True)
             # Semi-conscious in a nap too: felt needs ride along (see dream).
             needs_section = self._needs_prompt_section_unlocked()
+            age_section = self._age_prompt_section_unlocked()
 
         # If context is crowded, only expose a recent slice.
         if ctx_pct < 50:
@@ -4357,6 +4417,7 @@ class BubbleDaemon:
             "[[BUBBLE:drop_need:name]].\n"
             "No extra prose outside the block and command lines.\n\n"
             f"{needs_section}\n\n"
+            f"{age_section}\n\n"
             f"Nap reason: {reason}\n"
             f"Context pressure: {ctx_pct}% ({trunc_note})\n\n"
             "Conversation slice:\n"

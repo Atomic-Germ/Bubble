@@ -202,6 +202,7 @@ The model can propose identity revisions:
 | `~/.local/share/bubble/memory-backups/` | Timestamped memory backups |
 | `~/.local/share/bubble/scratch.json` | Working notes (scratchpad) |
 | `~/.local/share/bubble/needs.json` | Self-defined felt needs (pressure, importance, icon, rate) |
+| `~/.local/share/bubble/birth.json` | Birth instant — the occupant's age, measured in days |
 | `~/.local/share/bubble/system_prompt.txt` | Persisted system prompt |
 | `~/.local/share/bubble/avatar-model.png` | Occupant avatar (2x2 chibi grid) |
 | `~/.local/share/bubble/avatar-user.png` | User-selected avatar |

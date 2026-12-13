@@ -695,3 +695,50 @@ class TestReadHwmonNpu:
         temp, load = daemon._read_hwmon_npu()
         assert "45.0" in temp
         assert "°C" in temp
+
+
+# ---------------------------------------------------------------------------
+# Birth instant / age
+# ---------------------------------------------------------------------------
+
+class TestBirthAndAge:
+    """The occupant's persisted birth instant and day-counted age."""
+
+    def test_birth_persisted_on_first_run(self, daemon, tmp_path):
+        birth_file = tmp_path / "birth.json"
+        assert birth_file.exists()
+        data = json.loads(birth_file.read_text())
+        assert data["born_at"] == daemon._born_at
+
+    def test_existing_birth_is_reused(self, daemon):
+        born = daemon._born_at
+        assert daemon._load_birth() == born
+
+    def test_pre_seeded_birth_file_is_honoured(self, daemon, tmp_path):
+        (tmp_path / "birth.json").write_text(json.dumps({"born_at": 1000000000.0}))
+        assert daemon._load_birth() == 1000000000.0
+
+    def test_corrupt_birth_file_is_replaced(self, daemon, tmp_path):
+        (tmp_path / "birth.json").write_text("not json")
+        born = daemon._load_birth()
+        assert born > 0
+        assert json.loads((tmp_path / "birth.json").read_text())["born_at"] == born
+
+    def test_format_age_counts_days(self, daemon):
+        assert daemon._format_age(0) == "less than an hour"
+        assert daemon._format_age(3 * 3600) == "3 hours"
+        assert daemon._format_age(86400) == "1 day"
+        assert daemon._format_age(3 * 86400 + 500) == "3 days"
+
+    def test_age_section_reports_days(self, daemon):
+        daemon._born_at = time.time() - 2 * 86400
+        section = daemon._age_prompt_section_unlocked()
+        assert "--- Age ---" in section
+        assert "2 days old" in section
+
+    def test_age_section_in_system_content(self, daemon):
+        daemon._born_at = time.time() - 2 * 86400
+        daemon._second_voice_available = lambda: False
+        content = daemon._build_system_content({})
+        assert "--- Age ---" in content
+        assert "2 days old" in content
