@@ -144,6 +144,11 @@ The model can propose identity revisions:
 | `BUBBLE_TIME_POLL_SECONDS` | `15` | Temporal sampling interval |
 | `BUBBLE_NEEDS_ENABLED` | `on` | Self-defined needs (`off` disables parser, tick, badges) |
 | `BUBBLE_NEED_DEFAULT_RATE` | `5.0` | Default need pressure gain, points/hour |
+| `BUBBLE_SECOND_VOICE_ROLE` | _(unset)_ | OFLM resident role for Second Voice (e.g. `voice` from `oflm serve --role voice=<tag>`); unset keeps the legacy sidecar port |
+| `BUBBLE_DECISION_SOURCE` | `role` | Decision gate source: `role` (generative OFLM chat role) or `embeddings` (prototype scoring with the embedding model) |
+| `BUBBLE_DECISION_ROLE` | _(unset)_ | OFLM resident role used when `BUBBLE_DECISION_SOURCE=role` (e.g. `decision`) |
+| `BUBBLE_DECISION_MODE` | `off` | Decision gates: `off` / `shadow` (log only) / `on` (gate) |
+| `BUBBLE_DECISION_TIMEOUT` | `10.0` | Decision-role completion timeout (seconds) |
 
 ## GSettings keys
 

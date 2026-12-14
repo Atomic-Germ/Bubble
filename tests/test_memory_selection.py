@@ -254,7 +254,7 @@ class TestSemanticMemoryBonus:
         daemon._embed_mode = "on"
         daemon._embed_enabled_checked = True
         daemon._embed_enabled_runtime = True
-        monkeypatch.setattr(daemon, "_embed_text", lambda t: mem_vec)
+        monkeypatch.setattr(daemon, "_embed_text", lambda t, task="query": mem_vec)
         bonus = daemon._semantic_memory_bonus(query_vec, "key", "value")
         assert 1 <= bonus <= 6  # sim=1.0 → 6, sim≈0.5 → 3
 
@@ -262,7 +262,7 @@ class TestSemanticMemoryBonus:
         daemon._embed_mode = "on"
         daemon._embed_enabled_checked = True
         daemon._embed_enabled_runtime = True
-        monkeypatch.setattr(daemon, "_embed_text", lambda t: [1, 0])
+        monkeypatch.setattr(daemon, "_embed_text", lambda t, task="query": [1, 0])
         bonus = daemon._semantic_memory_bonus([0, 1], "key", "value")
         assert bonus == 0
 
@@ -270,7 +270,7 @@ class TestSemanticMemoryBonus:
         daemon._embed_mode = "on"
         daemon._embed_enabled_checked = True
         daemon._embed_enabled_runtime = True
-        monkeypatch.setattr(daemon, "_embed_text", lambda t: [-1, 0])
+        monkeypatch.setattr(daemon, "_embed_text", lambda t, task="query": [-1, 0])
         bonus = daemon._semantic_memory_bonus([0, 1], "key", "value")
         assert bonus == 0
 
@@ -283,7 +283,7 @@ class TestSemanticMemoryBonus:
         daemon._embed_enabled_checked = True
         daemon._embed_enabled_runtime = True
         # ~0.57 similarity
-        monkeypatch.setattr(daemon, "_embed_text", lambda t: [0.3, 0.9])
+        monkeypatch.setattr(daemon, "_embed_text", lambda t, task="query": [0.3, 0.9])
         bonus = daemon._semantic_memory_bonus([0.5, 0.5], "key", "value")
         assert 1 <= bonus <= 5
 
@@ -292,7 +292,7 @@ class TestSemanticMemoryBonus:
         daemon._embed_mode = "on"
         daemon._embed_enabled_checked = True
         daemon._embed_enabled_runtime = True
-        monkeypatch.setattr(daemon, "_embed_text", lambda t: None)
+        monkeypatch.setattr(daemon, "_embed_text", lambda t, task="query": None)
         bonus = daemon._semantic_memory_bonus([0.1], "key", "value")
         assert bonus == 0
 

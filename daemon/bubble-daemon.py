@@ -83,6 +83,24 @@ DEFAULT_SECOND_VOICE_PROMPT = (
     "surface blind spots, and suggest tighter framing. Keep responses concise and actionable."
 )
 
+# Embedding-prototype decisions (BUBBLE_DECISION_SOURCE=embeddings): each gate
+# is scored by cosine to example statements of its yes/no sides, client-side,
+# with the embedding model Bubble already uses for memory recall. Deliberately
+# plain statements -- prototypes are compared in the same embedding task, so
+# what matters is that the two sides are separable, not eloquent.
+DECISION_PROTOTYPES: dict[str, dict[str, list[str]]] = {
+    "second_voice_gate": {
+        "yes": [
+            "The assistant should consult its second voice to review this draft for blind spots.",
+            "Reflection on this draft would help; a second perspective should check it.",
+        ],
+        "no": [
+            "No reflection is needed; the draft is fine as it is and should proceed.",
+            "Proceed without review; consulting a second voice would add nothing here.",
+        ],
+    },
+}
+
 # Dream-space consolidation: curate the full context, decide what matters,
 # then summarize. The compacted context is injected back into the bubble and
 # embedded in the embedding space; a timestamped dream log keeps the history.
@@ -455,6 +473,18 @@ class BubbleDaemon:
         self._embed_enabled_runtime = False
         self._embed_cache: dict[str, list[float]] = {}
         self._embed_lock = threading.Lock()
+        # Learned from the server: OFLM refuses task_type for embedding models
+        # that declare no task prompts, so a refusal disables it for good
+        # rather than re-trying a request shape that can never succeed.
+        self._embed_task_supported: bool | None = None
+        # What OFLM measured about the loaded model's chat template (tools,
+        # tool calls, ...), fetched once from /api/ps. Empty = unknown, and
+        # unknown means the baseline: assume the model is meant for nothing
+        # in particular, i.e. no tools. The text intent protocol below is the
+        # resident's deliberate, voiced channel and works regardless.
+        self._chat_caps: dict = {}
+        self._chat_caps_checked = False
+        self._chat_caps_last_try = 0.0
         self._second_voice_mode = os.environ.get("BUBBLE_SECOND_VOICE", "auto").strip().lower()
         if self._second_voice_mode not in {"auto", "on", "off"}:
             self._second_voice_mode = "auto"
@@ -462,6 +492,25 @@ class BubbleDaemon:
         self._second_voice_model = (
             os.environ.get("BUBBLE_SECOND_VOICE_MODEL", "").strip() or "local"
         )
+        # With BUBBLE_SECOND_VOICE_ROLE set, the second voice is a named
+        # resident role inside the one OFLM server (oflm serve --role
+        # voice=<tag>) instead of a second server on its own port: same
+        # daemon port, addressed by role name, no eviction of the primary.
+        self._second_voice_role = os.environ.get("BUBBLE_SECOND_VOICE_ROLE", "").strip()
+        # Decision source: a resident OFLM chat role (BUBBLE_DECISION_ROLE,
+        # a generative decision model beside the primary) or embedding
+        # prototypes scored client-side with the existing embedding model --
+        # both already-exist shapes, nothing decision-specific in the server.
+        # off/shadow/on: shadow logs what the decision would do and changes
+        # nothing.
+        self._decision_role = os.environ.get("BUBBLE_DECISION_ROLE", "").strip()
+        self._decision_source = os.environ.get("BUBBLE_DECISION_SOURCE", "role").strip().lower()
+        if self._decision_source not in {"role", "embeddings"}:
+            self._decision_source = "role"
+        self._decision_mode = os.environ.get("BUBBLE_DECISION_MODE", "off").strip().lower()
+        if self._decision_mode not in {"off", "shadow", "on"}:
+            self._decision_mode = "off"
+        self._decision_timeout = self._get_float_env("BUBBLE_DECISION_TIMEOUT", 10.0, 1.0, 60.0)
         self._second_voice_prompt = (
             os.environ.get("BUBBLE_SECOND_VOICE_PROMPT", "").strip()
             or DEFAULT_SECOND_VOICE_PROMPT
@@ -2195,7 +2244,7 @@ class BubbleDaemon:
         )
         query_vec = None
         if semantic_query and self._embeddings_enabled():
-            query_vec = self._embed_text(semantic_query)
+            query_vec = self._embed_text(semantic_query, task="query")
 
         items = list(user_mem.items())
         if not query_terms:
@@ -2268,7 +2317,7 @@ class BubbleDaemon:
         text = f"{key}\n{value}".strip()
         if not text:
             return 0
-        vec = self._embed_text(text)
+        vec = self._embed_text(text, task="document")
         if not vec:
             return 0
         sim = self._cosine_similarity(query_vec, vec)
@@ -2296,20 +2345,22 @@ class BubbleDaemon:
 
         return self._embed_enabled_runtime
 
-    def _embed_text(self, text: str) -> list[float] | None:
+    def _embed_text(self, text: str, task: str = "query") -> list[float] | None:
         clean = (text or "").strip()
         if not clean:
             return None
         if len(clean) > self._embed_max_text_chars:
             clean = clean[: self._embed_max_text_chars]
 
-        cache_key = f"{self._embed_model}:{hashlib.sha1(clean.encode('utf-8', 'ignore')).hexdigest()}"
+        # The task changes the vector (a document embedded as a query is
+        # silently a different, worse vector), so it is part of the identity.
+        cache_key = f"{self._embed_model}:{task}:{hashlib.sha1(clean.encode('utf-8', 'ignore')).hexdigest()}"
         with self._embed_lock:
             cached = self._embed_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        vec = self._embed_text_raw(clean)
+        vec = self._embed_text_raw(clean, task=task)
         if vec is None:
             return None
 
@@ -2317,36 +2368,96 @@ class BubbleDaemon:
             self._embed_cache[cache_key] = vec
         return vec
 
-    def _embed_text_raw(self, text: str) -> list[float] | None:
+    def _embed_text_raw(self, text: str, task: str | None = None) -> list[float] | None:
         url = f"http://127.0.0.1:{self._port}/v1/embeddings"
-        payload = {
-            "model": self._embed_model,
-            "input": text,
-        }
-        try:
-            # Embeddings are auxiliary: retry, but with a short cooldown so a
-            # missing backend doesn't stall memory selection.
-            r = self._post_with_retry(
-                url, payload, timeout=self._embed_timeout,
-                attempts=2, base_delay=0.2,
-            )
-            if not r.ok and self._embed_model == "embed-gemma:300m":
-                payload["model"] = "embed-gemma"
+        # Candidate request shapes, best first: with the task prompt, without
+        # it (for embedding models that declare none -- OFLM refuses such a
+        # request rather than ignoring the task), each under the configured
+        # model name and then the short alias some installs register.
+        models = [self._embed_model]
+        if self._embed_model == "embed-gemma:300m":
+            models.append("embed-gemma")
+        candidates: list[dict] = []
+        for model_name in models:
+            if task and self._embed_task_supported is not False:
+                candidates.append({"model": model_name, "input": text, "task_type": task})
+            candidates.append({"model": model_name, "input": text})
+
+        task_refused = False
+        for payload in candidates:
+            try:
+                # Embeddings are auxiliary: retry, but with a short cooldown so a
+                # missing backend doesn't stall memory selection.
                 r = self._post_with_retry(
                     url, payload, timeout=self._embed_timeout,
                     attempts=2, base_delay=0.2,
                 )
-            r.raise_for_status()
-            data = r.json()
-            arr = data.get("data") or []
-            if not arr:
-                return None
-            emb = arr[0].get("embedding")
-            if isinstance(emb, list) and emb:
-                return [float(v) for v in emb]
-        except Exception as exc:
-            log.debug("Embedding request failed: %s", exc)
+                if not r.ok:
+                    if "task_type" in payload:
+                        task_refused = True
+                    continue
+                data = r.json()
+                arr = data.get("data") or []
+                if not arr:
+                    return None
+                emb = arr[0].get("embedding")
+                if isinstance(emb, list) and emb:
+                    if "task_type" in payload:
+                        self._embed_task_supported = True
+                    elif task_refused:
+                        # The task shape was refused and the plain shape worked:
+                        # this embedding model declares no task prompts.
+                        self._embed_task_supported = False
+                        log.info("Embedding model %s takes no task prompts; embedding without task_type", self._embed_model)
+                    return [float(v) for v in emb]
+            except Exception as exc:
+                log.debug("Embedding request failed: %s", exc)
         return None
+
+    def _chat_template_capabilities(self) -> dict:
+        """What OFLM measured about the loaded model's chat template.
+
+        Fetched once from /api/ps (which lists the chat model only because it
+        is loaded and probed). Any failure leaves the baseline empty dict:
+        assume the model is meant for nothing in particular. An explicit
+        BUBBLE_CTX still wins over the context length OFLM reports.
+        """
+        if self._chat_caps_checked:
+            return self._chat_caps
+        # A failed lookup (OFLM still loading its first model) is retried
+        # after a minute, not hammered on every message.
+        now = time.monotonic()
+        if now - self._chat_caps_last_try < 60:
+            return self._chat_caps
+        self._chat_caps_last_try = now
+        try:
+            r = requests.get(
+                f"http://127.0.0.1:{self._port}/api/ps", timeout=2,
+            )
+            if r.ok:
+                for entry in r.json().get("models") or []:
+                    caps = entry.get("chat_template") if isinstance(entry, dict) else None
+                    if isinstance(caps, dict):
+                        self._chat_caps_checked = True
+                        self._chat_caps = caps
+                        ctx_len = entry.get("context_length")
+                        explicit_ctx = os.environ.get("BUBBLE_CTX", "").strip().isdigit()
+                        if (isinstance(ctx_len, int) and ctx_len > 0
+                                and not explicit_ctx and ctx_len != self._ctx_size):
+                            log.info("Context length from OFLM: %d (was %d)", ctx_len, self._ctx_size)
+                            self._ctx_size = ctx_len
+                        break
+        except Exception as exc:
+            log.debug("Chat template capability lookup failed: %s", exc)
+        if not self._chat_caps:
+            log.info("No chat-template capabilities reported by OFLM; assuming a plain (non-tool) model")
+        elif self._chat_caps.get("supports_tools") and self._chat_caps.get("supports_tool_calls"):
+            log.info("Loaded model supports native tools (chat template probed by OFLM)")
+        return self._chat_caps
+
+    def _supports_native_tools(self) -> bool:
+        caps = self._chat_template_capabilities()
+        return bool(caps.get("supports_tools") and caps.get("supports_tool_calls"))
 
     @staticmethod
     def _cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -2525,6 +2636,8 @@ class BubbleDaemon:
         second_voice_active = self._second_voice_available()
         second_voice_state = "available" if second_voice_active else "unavailable"
         second_voice_hint = (
+            f"Second Voice role: {self._second_voice_role} on the OFLM server ({second_voice_state}, mode={self._second_voice_mode})."
+            if self._second_voice_role else
             f"Second Voice endpoint: 127.0.0.1:{self._second_voice_port} ({second_voice_state}, mode={self._second_voice_mode})."
         )
         parts.append("--- Second Voice ---\n" + second_voice_hint)
@@ -2595,11 +2708,22 @@ class BubbleDaemon:
 
         ok = False
         try:
-            r = requests.get(
-                f"http://127.0.0.1:{self._second_voice_port}/v1/models",
-                timeout=1.2,
-            )
-            ok = r.ok
+            if self._second_voice_role:
+                r = requests.get(
+                    f"http://127.0.0.1:{self._port}/api/ps",
+                    timeout=1.2,
+                )
+                if r.ok:
+                    ok = any(
+                        isinstance(e, dict) and e.get("role") == self._second_voice_role
+                        for e in (r.json().get("models") or [])
+                    )
+            else:
+                r = requests.get(
+                    f"http://127.0.0.1:{self._second_voice_port}/v1/models",
+                    timeout=1.2,
+                )
+                ok = r.ok
         except Exception:
             ok = False
 
@@ -2850,6 +2974,112 @@ class BubbleDaemon:
             f"{second_voice_text.strip()}"
         )
 
+    def _second_voice_endpoint(self) -> tuple[int, str]:
+        if self._second_voice_role:
+            return self._port, self._second_voice_role
+        return self._second_voice_port, self._second_voice_model
+
+    def _decision_consult_embeddings(self, kind: str, text: str) -> str:
+        """Score a gate by embedding prototypes; 'yes'/'no'/'' (unavailable).
+
+        Both sides are embedded as documents, the gate text too, so the
+        comparison is within one task. The closer side wins; the margin is
+        logged by _decision_allows' caller-visible answer plus this line.
+        """
+        prototypes = DECISION_PROTOTYPES.get(kind)
+        if not prototypes or not self._embeddings_enabled():
+            return ""
+        text_vec = self._embed_text(text, task="document")
+        if not text_vec:
+            return ""
+        best: dict[str, float] = {}
+        for label, examples in prototypes.items():
+            sims = []
+            for example in examples:
+                vec = self._embed_text(example, task="document")
+                if vec:
+                    sims.append(self._cosine_similarity(text_vec, vec))
+            if not sims:
+                return ""
+            best[label] = max(sims)
+        if "yes" not in best or "no" not in best:
+            return ""
+        answer = "yes" if best["yes"] >= best["no"] else "no"
+        log.info(
+            "Decision[%s] embeddings yes=%.3f no=%.3f -> %s",
+            kind, best["yes"], best["no"], answer,
+        )
+        return answer
+
+    def _decision_consult(self, kind: str, text: str) -> str:
+        """Ask the configured decision source one small question; '' if unavailable.
+
+        Source "role": the decision model is a resident OFLM chat role
+        (BUBBLE_DECISION_ROLE), so this is an ordinary short completion on the
+        main port -- it never touches the primary's engine. Parsing stays
+        deliberately crude until the model's own output contract is measured
+        in shadow mode (vet candidates with `oflm-test --decision` first).
+        Source "embeddings": prototype scoring, no model call beyond the
+        embedding model Bubble already uses.
+        """
+        if self._decision_mode == "off":
+            return ""
+        if self._decision_source == "embeddings":
+            return self._decision_consult_embeddings(kind, text)
+        if not self._decision_role:
+            return ""
+        payload = {
+            "model": self._decision_role,
+            "stream": False,
+            "max_tokens": 8,
+            # A decision is a system-one judgement: thinking models otherwise
+            # spend the whole budget inside <think> blocks and never answer
+            # (measured live against Jev GGUFs in OFLM -- see oflm-test
+            # --decision, which sends the same pair).
+            "think": False,
+            "reasoning_effort": "none",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a decision model for a resident assistant. "
+                        "Answer with a single word: yes or no."
+                    ),
+                },
+                {"role": "user", "content": f"[{kind}] {text}"},
+            ],
+        }
+        try:
+            r = self._post_with_retry(
+                f"http://127.0.0.1:{self._port}/v1/chat/completions",
+                payload, timeout=self._decision_timeout, attempts=1,
+            )
+            r.raise_for_status()
+            return self._strip_think_blocks(self._parse_completion_text(r.json())).strip()
+        except Exception as exc:
+            log.debug("Decision consult (%s) failed: %s", kind, exc)
+            return ""
+
+    def _decision_allows(self, kind: str, text: str) -> bool:
+        """Shadow logs, on gates. Off (or no answer) always allows.
+
+        A decision is a refusal only when its first word is no/skip/false --
+        deliberately provisional: shadow mode exists to measure how the
+        decision model actually answers before this interpretation is trusted.
+        """
+        if self._decision_mode == "off":
+            return True
+        if self._decision_source == "role" and not self._decision_role:
+            return True
+        answer = self._decision_consult(kind, text)
+        first = answer.split()[0].strip(".,:;!?").lower() if answer.split() else ""
+        allowed = first not in {"no", "skip", "false"}
+        log.info(
+            "Decision[%s] source=%s mode=%s answer=%r first_word=%r allowed=%s",
+            kind, self._decision_source, self._decision_mode, answer[:80], first, allowed,
+        )
+        return allowed if self._decision_mode == "on" else True
+
     def _consult_second_voice(
         self,
         request: str,
@@ -2863,6 +3093,14 @@ class BubbleDaemon:
         if not focus:
             focus = "Review the latest draft answer for framing, consistency, and blind spots."
 
+        # A resident intent to consult is the deliberate, voiced choice and is
+        # honoured by default; the decision role may only gate it when Bubble
+        # is configured on (shadow mode logs what it would have done).
+        gate_text = f"{focus}\n\nDraft:\n{draft_text.strip()[:2000]}"
+        if not self._decision_allows("second_voice_gate", gate_text):
+            log.info("Second Voice consult gated off by the decision role")
+            return ""
+
         recent = self._second_voice_recent_context(limit_msgs=3)
         user_payload = (
             "Primary model consult request:\n"
@@ -2875,8 +3113,9 @@ class BubbleDaemon:
             f"{recent}"
         )
 
+        voice_port, voice_model = self._second_voice_endpoint()
         payload = {
-            "model": self._second_voice_model,
+            "model": voice_model,
             "stream": False,
             "messages": [
                 {"role": "system", "content": self._second_voice_prompt},
@@ -2885,7 +3124,7 @@ class BubbleDaemon:
         }
         try:
             r = self._post_with_retry(
-                f"http://127.0.0.1:{self._second_voice_port}/v1/chat/completions",
+                f"http://127.0.0.1:{voice_port}/v1/chat/completions",
                 payload, timeout=self._second_voice_timeout,
             )
             r.raise_for_status()
@@ -3092,6 +3331,12 @@ class BubbleDaemon:
         hardware_state: str,
     ) -> None:
         url   = f"http://127.0.0.1:{self._port}/v1/chat/completions"
+        # One-shot (retried for a minute if OFLM is still loading): learn what
+        # the loaded template can do and the real context length. The intent
+        # protocol in the replies is parsed either way -- it is how the
+        # resident makes deliberate choices out loud, and it is also the only
+        # channel a non-tool model has.
+        self._chat_template_capabilities()
         model = self._auto_model()
         payload = {
             "model":    model,
@@ -4266,7 +4511,7 @@ class BubbleDaemon:
                 self._last_memory_change_time = time.monotonic()
 
             # 5. Embed the compacted context into the embedding space.
-            self._embed_text(compacted)
+            self._embed_text(compacted, task="document")
 
             # 6. Record the dream in the timestamped log.
             image_path = self._save_image_data_uri(image_data_uri, prefix="dream") if image_data_uri else None
