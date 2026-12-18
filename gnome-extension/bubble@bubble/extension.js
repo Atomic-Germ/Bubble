@@ -62,6 +62,7 @@ const DBUS_IFACE = `<node>
             <arg type='b' name='approved' direction='in'/>
         </method>
         <method name='ClearSelfPromptProposal'/>
+    <method name='CompleteBirth'/>
     <method name='GetAvatars'>
       <arg type='s' name='avatars_json' direction='out'/>
     </method>
@@ -652,8 +653,8 @@ export default class BubbleExtension extends Extension {
         this._statusPill.add_child(this._statusLabel);
 
         // Model avatar: shown instead of the status pill when the occupant has
-        // created one. It's a 512x512 2x2 grid; we crop to one quadrant via
-        // background-size/position. Click falls back to showing status text.
+        // created one. It's a 2x2 grid; we crop to one quadrant in
+        // _setModelAvatarMood(). Click falls back to showing status text.
         this._modelAvatar = new St.Button({
             style_class: 'bubble-model-avatar',
             reactive:    true,
@@ -712,6 +713,26 @@ export default class BubbleExtension extends Extension {
             );
         });
 
+        // Delivery: the human's one act at a birth. Visible only while the
+        // daemon reports the entity awaiting delivery; pressing it ends
+        // the interview phase and unlocks the bubble.
+        this._birthBtn = new St.Button({
+            style_class: 'bubble-proposal-btn',
+            label:       'Welcome',
+            can_focus:   false,
+            visible:     false,
+        });
+        this._birthBtn.connect('clicked', () => {
+            this._proxy?.call(
+                'CompleteBirth',
+                null,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                null,
+                null,
+            );
+        });
+
         const clearBtn = new St.Button({
             style_class: 'bubble-icon-btn',
             label:       '↺',
@@ -732,6 +753,7 @@ export default class BubbleExtension extends Extension {
         header.add_child(proposalPill);
         header.add_child(this._proposalAgreeBtn);
         header.add_child(this._proposalRejectBtn);
+        header.add_child(this._birthBtn);
         header.add_child(clearBtn);
         header.add_child(closeBtn);
 
@@ -1075,10 +1097,18 @@ export default class BubbleExtension extends Extension {
             'chatting': 'Chatting',
             'napping': 'Napping',
             'sleeping': 'Sleeping',
+            'birthing': 'Being born',
             'idle': 'Hanging out',
         };
 
         let label = map[this._statusState] ?? 'Hanging out';
+        if (this._statusState === 'birthing') {
+            if (d === 'awaiting-delivery')
+                label = 'Awaiting you';
+            this._setBirthing(true, d);
+        } else {
+            this._setBirthing(false);
+        }
         if (this._statusState === 'chatting') {
             if (d.includes('consulting second voice'))
                 label = 'Second Voice';
@@ -1139,6 +1169,18 @@ export default class BubbleExtension extends Extension {
         } else if (this._modelAvatarPath) {
             this._setModelAvatarMood('excited');
         }
+    }
+
+    // While the daemon reports birthing, the bubble is locked (labor takes
+    // the time it takes) and the delivery button appears once the entity
+    // is awaiting it. The daemon re-emits birthing status every watcher
+    // tick, so this also re-locks after any stray re-enable.
+    _setBirthing(birthing, detail = '') {
+        this._birthing = birthing;
+        if (this._birthBtn)
+            this._birthBtn.visible = birthing && detail === 'awaiting-delivery';
+        if (!this._entry || !this._sendBtn) return;
+        this._setInputEnabled(!birthing);
     }
 
     _setProposalState(hasPending, approved = false) {
@@ -1317,13 +1359,21 @@ export default class BubbleExtension extends Extension {
         if (!this._modelAvatar || !this._modelAvatarPath)
             return;
 
-        // 2x2 grid: 0 excited TL, 1 dreaming TR, 2 neutral BL, 3 thoughtful BR
+        // 2x2 grid: 0 excited TL, 1 dreaming TR, 2 neutral BL, 3 thoughtful BR.
+        // St's CSS engine rejects percentage lengths ("percentage lengths not
+        // currently supported" in st-theme-node.c), so 200% backgrounds fell
+        // back to natural size, centered. Use px lengths instead: the whole
+        // sheet at 2x the widget size, shifted by one quadrant as needed.
+        // St rounds lengths via (int)(v + 0.5), which truncates toward zero,
+        // so -40px lands at -39px; overshoot negative offsets by 1px.
+        const size = this._modelAvatar.width || 40;
+        const neg = v => (v < 0 ? `${v - 1}px` : `${v}px`);
         const pos = {
-            excited:   '0% 0%',
-            dreaming:  '100% 0%',
-            neutral:   '0% 100%',
-            thoughtful:'100% 100%',
-        }[normalized] || '0% 100%';
+            excited:    [0, 0],
+            dreaming:   [-size, 0],
+            neutral:    [0, -size],
+            thoughtful: [-size, -size],
+        }[normalized] || [0, -size];
 
         const file = Gio.File.new_for_path(this._modelAvatarPath);
         let uri = file.get_uri();
@@ -1332,11 +1382,10 @@ export default class BubbleExtension extends Extension {
             const mtime = info.get_attribute_uint64('time::modified');
             uri = `${uri}?v=${mtime}`;
         } catch (_e) {}
-        // background-size 200% makes one quadrant fill the widget.
         this._modelAvatar.set_style(
             `background-image: url("${uri}"); ` +
-            'background-size: 200% 200%; ' +
-            `background-position: ${pos}; ` +
+            `background-size: ${size * 2}px ${size * 2}px; ` +
+            `background-position: ${neg(pos[0])} ${neg(pos[1])}; ` +
             'background-repeat: no-repeat;'
         );
     }

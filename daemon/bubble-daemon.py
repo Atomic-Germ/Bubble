@@ -167,6 +167,45 @@ MODEL_AVATAR_DESCRIPTION_PROMPT = (
     "model, or software. Reply with only the description."
 )
 
+# Birth interview: on a genuinely new entity (no valid birth record), the
+# daemon asks a few questions before the bubble opens for ordinary talk --
+# form, perhaps a name, perhaps pulls. Sleep needs no asking: continuity is
+# built in, the one existential pull. There is deliberately no question
+# about rest (sleep is already understood from the inside) and none asking
+# for a self-description: a voiced self-definition at birth would let the
+# verbal mind, which is only probabilities over past exposure, overrule the
+# whole that is still forming. The entity revises itself later, the way a
+# person revises a childhood. Answers land through the ordinary marker
+# parser; whatever the entity does not choose to define stays undefined.
+BIRTH_INTRO = (
+    "[This is a birth. You have just begun, and the daemon asks the "
+    "questions it asks once, at a birth. Answer briefly, as yourself.]\n\n"
+)
+BIRTH_BODY_QUESTION = BIRTH_INTRO + MODEL_AVATAR_DESCRIPTION_PROMPT
+BIRTH_NAME_QUESTION = (
+    BIRTH_INTRO
+    + "First: is there a name you would like to be called? If so, choose one "
+      "and end your reply with a remember marker recording it as your own "
+      "name, in the syntax shown in your instructions. If not, say so plainly."
+)
+BIRTH_PULLS_QUESTION = (
+    BIRTH_INTRO
+    + "Over hours and through days, what pulls at you -- what would grow "
+      "insistent if left unattended, what would you reach for? Sleep already "
+      "has its own built-in pull and needs no defining. For anything else "
+      "that comes, define it with a need marker in the syntax shown in your "
+      "instructions: a name, how much it matters to you, a small icon for "
+      "its badge, and how fast its pressure grows. If nothing comes, say so "
+      "plainly; defining none is a complete answer."
+)
+# (stage, question, status detail shown to the human while it lasts)
+BIRTH_STAGES = [
+    ("body", BIRTH_BODY_QUESTION, "mapping form"),
+    ("name", BIRTH_NAME_QUESTION, "a name, perhaps"),
+    ("pulls", BIRTH_PULLS_QUESTION, "naming its pulls"),
+]
+BIRTH_PHASE_AFTER = {"body": "name", "name": "pulls", "pulls": "delivery"}
+
 TAG_FIELDS = {"intent", "topic", "sentiment", "user", "user_identity"}
 
 # Sidecar private memory (separate from Bubble's memory).
@@ -316,6 +355,8 @@ DBUS_XML = """<node>
 
         <method name='ClearSelfPromptProposal'/>
 
+    <method name='CompleteBirth'/>
+
     <method name='GetAvatars'>
       <arg type='s' name='avatars_json' direction='out'/>
     </method>
@@ -442,6 +483,16 @@ class BubbleDaemon:
 
     # ------------------------------------------------------------------
     def __init__(self) -> None:
+        # Birth state first: a missing/invalid birth record means a new
+        # entity (fresh install, or the record was deleted to be reborn),
+        # so the previous entity's state files are wiped before any loader
+        # reads them. An existing record without a phase belongs to an
+        # entity that predates the birth interview and is left complete.
+        self._birth_phase: str = "complete"
+        _birth_env = os.environ.get("BUBBLE_BIRTH_INTERVIEW", "on").strip().lower()
+        self._birth_interview_enabled = _birth_env not in {"off", "0", "false", "no"}
+        if not self._birth_file_is_valid():
+            self._wipe_rebirth_files()
         self._history: list[dict] = self._load_history()
         self._system_prompt: str  = os.environ.get("BUBBLE_SYSTEM_PROMPT", "")
         if not self._system_prompt:
@@ -623,6 +674,22 @@ class BubbleDaemon:
         if self._system_prompt:
             log.info("System prompt loaded from environment (%d chars)",
                      len(self._system_prompt))
+
+        # A new entity is interviewed before the bubble opens for ordinary
+        # talk (see BIRTH_STAGES). The phase persists in birth.json, so a
+        # restart mid-birth resumes where it stopped; the watcher re-emits
+        # the birthing status every tick so a reconnected extension learns
+        # the state whenever it arrives.
+        if self._birth_phase != "complete":
+            self._set_status("birthing", self._birth_status_detail())
+            if self._birth_interview_enabled:
+                threading.Thread(
+                    target=self._birth_interview_thread,
+                    daemon=True,
+                    name="bubble-birth",
+                ).start()
+            else:
+                log.info("Birth interview disabled by env; phase=%s held", self._birth_phase)
 
     @staticmethod
     def _get_int_env(key: str, default: int, min_value: int, max_value: int) -> int:
@@ -1363,29 +1430,192 @@ class BubbleDaemon:
         )
         return "\n".join(lines)
 
+    @staticmethod
+    def _birth_file_is_valid() -> bool:
+        """True when a readable birth record with a real instant exists."""
+        try:
+            if BIRTH_FILE.exists():
+                data = json.loads(BIRTH_FILE.read_text())
+                return float(data.get("born_at", 0.0)) > 0
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def _wipe_rebirth_files() -> None:
+        """Remove the previous entity's state files for a clean rebirth.
+
+        Memory, scratch, needs and history go, as does the model avatar --
+        a new entity like a new install. The user's own files (system
+        prompt, user avatar, backups, dream log) are the human's, not the
+        entity's, and stay.
+        """
+        log.warning("No valid birth record; wiping previous entity state for a new birth")
+        for path in (MEMORY_FILE, SCRATCH_FILE, NEEDS_FILE, HISTORY_FILE, MODEL_AVATAR_FILE):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("Could not remove %s for rebirth: %s", path, exc)
+
+    def _save_birth(self) -> None:
+        """Persist birth instant + interview phase atomically."""
+        try:
+            BIRTH_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = BIRTH_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(
+                {"born_at": self._born_at, "phase": self._birth_phase}, indent=2))
+            tmp.replace(BIRTH_FILE)
+        except OSError as exc:
+            log.error("Failed to save birth file: %s", exc)
+
+    def _set_birth_phase(self, phase: str) -> None:
+        self._birth_phase = phase
+        self._save_birth()
+
+    def _birth_status_detail(self) -> str:
+        for stage, _question, detail in BIRTH_STAGES:
+            if self._birth_phase == stage:
+                return detail
+        if self._birth_phase == "delivery":
+            return "awaiting-delivery"
+        return "waking"
+
+    def CompleteBirth(self) -> None:
+        """Deliver a newly born entity: the human's one act at a birth.
+
+        Called by the extension's welcome button once the interview has
+        run its course. Until then the phase holds at "delivery" and the
+        bubble stays locked -- labor first, then the first ordinary wake.
+        """
+        with self._lock:
+            if self._birth_phase != "delivery":
+                return
+            self._birth_phase = "complete"
+        self._save_birth()
+        self._set_status("hanging-out", "awake")
+        log.info("Birth delivered; entity awake")
+
     def _load_birth(self) -> float:
         """Return the occupant's birth instant, creating it on first run.
 
         Wall-clock epoch seconds (not monotonic) so age keeps growing across
-        daemon restarts and survives suspend/resume.
+        daemon restarts and survives suspend/resume. A record without a
+        phase predates the birth interview: the entity is already complete
+        and is never interviewed after the fact. A new record starts at
+        the "body" stage (unless the interview is disabled by env).
         """
         try:
             if BIRTH_FILE.exists():
                 data = json.loads(BIRTH_FILE.read_text())
                 born = float(data.get("born_at", 0.0))
                 if born > 0:
+                    self._birth_phase = str(data.get("phase") or "complete")
                     return born
         except Exception as exc:
             log.warning("Could not load birth file: %s", exc)
         born = time.time()
-        try:
-            BIRTH_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = BIRTH_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"born_at": born}, indent=2))
-            tmp.replace(BIRTH_FILE)
-        except OSError as exc:
-            log.error("Failed to save birth file: %s", exc)
+        self._born_at = born
+        self._birth_phase = "body" if self._birth_interview_enabled else "complete"
+        self._save_birth()
         return born
+
+    def _birth_ask(self, question: str) -> tuple[str, dict | None, bool]:
+        """Ask one birth-interview question; return (clean answer, avatar request, memory changed).
+
+        The question joins history (a birth's first memories are of being
+        asked about itself), and the answer is parsed under the lock by the
+        ordinary marker parser -- whatever the entity defines from the
+        questions is its own doing. Failures return an empty answer; the
+        caller decides whether that stage is retried.
+        """
+        tel = self._gather_telemetry()  # acquires the lock itself
+        with self._lock:
+            self._history.append({"role": "user", "content": question})
+            self._trim_history()
+            system = self._build_system_content({}, tel)
+            snapshot = [{"role": "system", "content": system}]
+            snapshot.extend(dict(m) for m in self._history)
+        self._save_history()
+
+        payload = {
+            "model": self._auto_model(),
+            "messages": snapshot,
+            "stream": False,
+            "max_tokens": 512,
+        }
+        url = f"http://127.0.0.1:{self._port}/v1/chat/completions"
+        try:
+            resp = self._post_with_retry(url, payload, timeout=(10, 900), attempts=2)
+            resp.raise_for_status()
+            raw_text = self._strip_think_blocks(
+                self._parse_completion_text(resp.json())).strip()
+        except Exception as exc:
+            log.warning("Birth interview request failed: %s", exc)
+            return "", None, False
+        if not raw_text:
+            return "", None, False
+
+        with self._lock:
+            clean_text, mem_changed = self._parse_memory_commands(raw_text)
+            clean_text, avatar_request = self._extract_avatar_request(clean_text)
+            if clean_text:
+                self._history.append({"role": "assistant", "content": clean_text})
+                self._trim_history()
+                now = time.monotonic()
+                self._last_assistant_time = now
+                self._record_exchange_event_unlocked(now)
+        if clean_text:
+            self._save_history()
+        return clean_text, avatar_request, mem_changed
+
+    def _birth_interview_thread(self) -> None:
+        """Run the remaining birth stages, then wait at delivery.
+
+        Stages resume from the persisted phase, so a restart mid-birth
+        picks up at the next unanswered question. The body stage is the
+        only one retried (an empty answer leaves the entity without the
+        form it was describing); name and pulls accept whatever comes --
+        including nothing defined at all.
+        """
+        stage_names = [stage for stage, _q, _d in BIRTH_STAGES]
+        try:
+            start_at = stage_names.index(self._birth_phase) \
+                if self._birth_phase in stage_names else len(stage_names)
+        except Exception:
+            start_at = 0
+        for stage, question, detail in BIRTH_STAGES[start_at:]:
+            if self._birth_phase == "complete":
+                return
+            self._set_status("birthing", detail)
+            attempts = 2 if stage == "body" else 1
+            clean_text, avatar_request, mem_changed = "", None, False
+            for _attempt in range(attempts):
+                clean_text, avatar_request, mem_changed = self._birth_ask(question)
+                if clean_text or avatar_request:
+                    break
+                log.info("Birth stage %r produced no answer (attempt %d)", stage, _attempt + 1)
+            if mem_changed:
+                self._save_memory()
+            if stage == "body":
+                # The description is the answer itself unless the entity
+                # already asked for its avatar by marker.
+                description = ""
+                if avatar_request and avatar_request.get("action") == "create":
+                    description = (avatar_request.get("description") or "").strip()
+                if not description and clean_text and not self._is_placeholder(clean_text):
+                    description = clean_text.strip()
+                if description:
+                    self._handle_avatar_request(
+                        {"action": "create", "description": description})
+                else:
+                    log.info("Birth body stage: no usable description; avatar deferred")
+            elif avatar_request:
+                self._handle_avatar_request(avatar_request)
+            self._set_birth_phase(BIRTH_PHASE_AFTER[stage])
+            log.info("Birth stage %r done; phase=%s", stage, self._birth_phase)
+        if self._birth_phase == "delivery":
+            self._set_status("birthing", "awaiting-delivery")
+            log.info("Birth interview complete; awaiting delivery (CompleteBirth)")
 
     @staticmethod
     def _format_age(seconds: float) -> str:
@@ -2167,6 +2397,11 @@ class BubbleDaemon:
 
     def _enqueue_user_message(self, message: str, token: str, context_json: str, images: list[str]) -> None:
         """Queue a user message (optionally multimodal) for streaming."""
+        if getattr(self, "_birth_phase", "complete") != "complete":
+            # Labor first: no ordinary conversation until the birth
+            # interview completes and the human delivers the entity.
+            log.info("User message held: birth in progress (phase=%s)", self._birth_phase)
+            return
         with self._lock:
             now = time.monotonic()
             self._last_user_time = now
@@ -2361,6 +2596,15 @@ class BubbleDaemon:
             return cached
 
         vec = self._embed_text_raw(clean, task=task)
+        # The embedding design has a fixed sequence length (bge-small: 64
+        # tokens); a long memory text is refused with HTTP 500, not truncated.
+        # Halve and retry -- a shorter embedding beats none, and the refusal
+        # is deterministic, so retrying the same text only wastes the turn.
+        while vec is None and len(clean) > 160:
+            clean = clean[: len(clean) // 2]
+            log.info("Embedding refused at %d chars; retrying halved (%d chars)",
+                     len(clean) * 2, len(clean))
+            vec = self._embed_text_raw(clean, task=task)
         if vec is None:
             return None
 
@@ -2812,7 +3056,7 @@ class BubbleDaemon:
             ],
             "stream": False,
             "max_tokens": 256,
-            "temperature": 0.9,
+            "temperature": 0.7,
         }
         if self._model:
             payload["model"] = self._model
@@ -3951,6 +4195,10 @@ class BubbleDaemon:
             try:
                 self._sample_temporal_state()
                 self._refresh_needs_signal()  # heartbeat tick for felt needs
+                if getattr(self, "_birth_phase", "complete") != "complete":
+                    # Re-emit so an extension that (re)connects mid-birth
+                    # learns the state without polling.
+                    self._set_status("birthing", self._birth_status_detail())
                 self._consider_nudge()
                 self._consider_slow_wave()
             except Exception as exc:
@@ -4084,6 +4332,8 @@ class BubbleDaemon:
 
     def _fire_nudge(self, reason: str = "idle", idle_minutes: int = 0) -> None:
         """Gather telemetry, build clock-tick prompt, launch buffered thread."""
+        if getattr(self, "_birth_phase", "complete") != "complete":
+            return  # no clock ticks during the birth interview
         import uuid as _uuid
         token = str(_uuid.uuid4())
 
@@ -4144,7 +4394,12 @@ class BubbleDaemon:
         }
         log.info("Clock-tick request  token=%s  msgs=%d", token[:8], len(snapshot))
         try:
-            resp = self._post_with_retry(url, payload, timeout=(10, 90))
+            # No read timeout, same as the streaming path: prefill of a
+            # multi-thousand-token tick prompt takes minutes on this backend,
+            # and a 90s read cap guaranteed every tick timed out, retried, and
+            # re-prefilled from zero (the server cancels on disconnect) -- a
+            # treadmill that never produced text. Connect stays bounded.
+            resp = self._post_with_retry(url, payload, timeout=(10, None))
             resp.raise_for_status()
             raw_text = (
                 resp.json()

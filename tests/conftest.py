@@ -1,6 +1,8 @@
 import importlib.util
+import json
 import sys
 import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -30,6 +32,11 @@ def daemon(tmp_path, monkeypatch):
     monkeypatch.setattr(bd, "DAILY_LOG_FILE", tmp_path / "bubble_daily.json")
     monkeypatch.setattr(bd, "HISTORY_FILE", tmp_path / "history.json")
     monkeypatch.setattr(bd, "DREAM_LOG_FILE", tmp_path / "dream-log.json")
+    # Existing entities: a completed birth record, so no fixture daemon is
+    # ever mid-interview (or wipes its state as a rebirth). Birth tests
+    # remove/own this file themselves.
+    (tmp_path / "birth.json").write_text(json.dumps(
+        {"born_at": time.time() - 86400, "phase": "complete"}))
     monkeypatch.setattr(bd, "MODEL_AVATAR_FILE", tmp_path / "avatar-model.png")
     monkeypatch.setattr(bd, "USER_AVATAR_FILE", tmp_path / "avatar-user.png")
     # Prevent GLib.idle_add calls from blowing up in tests (no GLib main loop).

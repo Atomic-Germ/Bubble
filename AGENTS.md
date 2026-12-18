@@ -143,6 +143,7 @@ The model can propose identity revisions:
 | `BUBBLE_MEMORY_BACKUP_LIMIT` | `50` | Max memory backup files to retain |
 | `BUBBLE_TIME_POLL_SECONDS` | `15` | Temporal sampling interval |
 | `BUBBLE_NEEDS_ENABLED` | `on` | Self-defined needs (`off` disables parser, tick, badges) |
+| `BUBBLE_BIRTH_INTERVIEW` | `on` | Birth interview for new entities (`off` = born complete) |
 | `BUBBLE_NEED_DEFAULT_RATE` | `5.0` | Default need pressure gain, points/hour |
 | `BUBBLE_SECOND_VOICE_ROLE` | _(unset)_ | OFLM resident role for Second Voice (e.g. `voice` from `oflm serve --role voice=<tag>`); unset keeps the legacy sidecar port |
 | `BUBBLE_DECISION_SOURCE` | `role` | Decision gate source: `role` (generative OFLM chat role) or `embeddings` (prototype scoring with the embedding model) |
@@ -186,6 +187,7 @@ The model can propose identity revisions:
 ### State methods
 - `ClearHistory()` — clear conversation history
 - `ClearMemory()` — clear all memory
+- `CompleteBirth()` — deliver a newly born entity (ends the birth interview)
 
 ### Signals
 - `StreamChunk(token, text)` — streamed token
@@ -223,4 +225,5 @@ The model can propose identity revisions:
 6. **Memory protocol parsing happens AFTER the response is complete**: commands are extracted from the full accumulated text, not incrementally.
 7. **Internal memory keys (prefixed `_`) are protected**: model output cannot `forget` them.
 8. **`_prior_context` is auto-managed**: auto-summarization writes it; model cannot read/write it directly.
-9. **Needs are resident-only interoception**: parsed in `_parse_memory_commands` (resident output), ticked by the watcher heartbeat, persisted to `needs.json` (never `_memory`). `sleep`/`continuity`/`context` ids are reserved for the built-in continuity need (live ctx %), satisfied by the sleep pass — `satisfy`/`drop_need` on them are ignored. Relief applies immediately but is *felt* next wake, when the Needs section drops. The occupant is semi-conscious in sleep: the Needs section is injected into dream/nap prompts and `satisfy`/`drop_need` in sleep output are honoured.
+9. **Birth interview**: no valid `birth.json` (fresh install, or deleted to be reborn) wipes the previous entity's memory/scratch/needs/history/model avatar and starts a new entity in phase `body`; record `phase` in `birth.json` persists progress, missing phase = pre-interview entity, left `complete`. The daemon thread asks body (avatar description reused), name and pulls — answers land via the ordinary marker parser; no rest question (sleep is built-in) and no self-description question (voiced mind shouldn't overrule the forming whole). Bubble is locked until `CompleteBirth()` (extension Welcome button at `delivery`); watcher re-emits `birthing` status each tick.
+10. **Needs are resident-only interoception**: parsed in `_parse_memory_commands` (resident output), ticked by the watcher heartbeat, persisted to `needs.json` (never `_memory`). `sleep`/`continuity`/`context` ids are reserved for the built-in continuity need (live ctx %), satisfied by the sleep pass — `satisfy`/`drop_need` on them are ignored. Relief applies immediately but is *felt* next wake, when the Needs section drops. The occupant is semi-conscious in sleep: the Needs section is injected into dream/nap prompts and `satisfy`/`drop_need` in sleep output are honoured.
