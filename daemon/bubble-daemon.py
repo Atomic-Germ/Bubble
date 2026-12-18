@@ -272,8 +272,20 @@ def _ensure_session_bus_address() -> None:
         os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_socket}"
         log.info("DBUS_SESSION_BUS_ADDRESS was unset; defaulted to %s", os.environ["DBUS_SESSION_BUS_ADDRESS"])
 
+# Tokens of freshly-built context injected on every wake beyond the
+# stored history/memory/scratch/system prompt: the memory-protocol
+# section, the template's own gloss, the needs/age/context sections and
+# framing. The context-pressure estimate must include these, or the
+# occupant is told she is comfortable while the real snapshot has
+# already overrun the model's context and OFLM truncates mid-prefill
+# (she loses the beginning of her own instructions -- dissociation by
+# plumbing). Calibrated to the built system content (~9-10k chars).
+SNAPSHOT_OVERHEAD_TOKENS = 2400
+
 # Estimated context window size (tokens).  Override with BUBBLE_CTX env var.
 # Used only for the context-pressure dream trigger; not sent to the model.
+# Capped at the context length OFLM reports for the loaded model: the
+# physical limit wins over configuration.
 def _get_ctx_size() -> int:
     env = os.environ.get("BUBBLE_CTX", "")
     if env.isdigit():
@@ -1333,12 +1345,11 @@ class BubbleDaemon:
     def _sleep_need_level_unlocked(self) -> int:
         """Built-in continuity pressure = live context fullness %. Lock held.
 
-        Inlined token estimate: _estimate_tokens() re-acquires the
-        (non-reentrant) lock, so it cannot be called from here.
+        Uses the same full-snapshot estimate as the dream thresholds:
+        continuity pressure is how full the next wake's prompt will be,
+        not just the stored history.
         """
-        total_chars = sum(len(m.get("content", "")) for m in self._history)
-        mem_chars = sum(len(v) for v in self._memory.values())
-        token_est = (total_chars + mem_chars) // 4
+        token_est = self._token_estimate_unlocked()
         return max(0, min(100, int(100 * token_est / self._ctx_size))) if self._ctx_size else 0
 
     @staticmethod
@@ -2466,6 +2477,7 @@ class BubbleDaemon:
                     "role": msg.get("role", ""),
                     "content": self._history_content_to_model(msg.get("content", "")),
                 })
+            snapshot = self._fit_snapshot(snapshot)
 
         self._save_history()
 
@@ -2731,10 +2743,14 @@ class BubbleDaemon:
                         self._chat_caps_checked = True
                         self._chat_caps = caps
                         ctx_len = entry.get("context_length")
-                        explicit_ctx = os.environ.get("BUBBLE_CTX", "").strip().isdigit()
+                        # The physical context is a hard ceiling: an
+                        # explicit BUBBLE_CTX may lower the working size
+                        # (a model that loses touch early) but never raise
+                        # it past what OFLM actually loaded.
                         if (isinstance(ctx_len, int) and ctx_len > 0
-                                and not explicit_ctx and ctx_len != self._ctx_size):
-                            log.info("Context length from OFLM: %d (was %d)", ctx_len, self._ctx_size)
+                                and ctx_len < self._ctx_size):
+                            log.info("Context length capped by OFLM: %d (was %d)",
+                                     ctx_len, self._ctx_size)
                             self._ctx_size = ctx_len
                         break
         except Exception as exc:
@@ -4494,6 +4510,7 @@ class BubbleDaemon:
             snapshot = [{"role": "system", "content": system_content}]
             snapshot.extend(self._history)
             snapshot.append({"role": "user", "content": clock_tick_msg})
+            snapshot = self._fit_snapshot(snapshot)
 
         threading.Thread(
             target=self._clock_tick_thread,
@@ -4704,12 +4721,60 @@ class BubbleDaemon:
             log.info("System going to sleep — triggering dream pass")
             self._check_dream(reason="sleep")
 
+    def _token_estimate_unlocked(self) -> int:
+        """Rough tokens in a snapshot built right now. Lock held.
+
+        Counts everything the daemon injects: conversation history,
+        memory (including prior-context and dream items), working notes,
+        the user system prompt, and the fixed overhead of the protocol
+        and gloss sections (SNAPSHOT_OVERHEAD_TOKENS). This estimate
+        drives sleepiness (dream/nap thresholds and the continuity
+        need), so undercounting it means the occupant overruns the
+        model's real context before she ever gets sleepy.
+        """
+        total_chars = sum(len(m.get("content", "")) for m in self._history)
+        mem_chars = sum(len(v) for v in self._memory.values())
+        scratch_chars = sum(len(v) for v in self._scratch.values())
+        prompt_chars = len(self._system_prompt or "")
+        return (total_chars + mem_chars + scratch_chars + prompt_chars) // 4 \
+            + SNAPSHOT_OVERHEAD_TOKENS
+
     def _estimate_tokens(self) -> int:
-        """Rough token estimate for the current history (4 chars ≈ 1 token)."""
+        """Rough token estimate for a snapshot built now (4 chars ≈ 1 token)."""
         with self._lock:
-            total_chars = sum(len(m.get("content", "")) for m in self._history)
-            mem_chars   = sum(len(v) for v in self._memory.values())
-        return (total_chars + mem_chars) // 4
+            return self._token_estimate_unlocked()
+
+    @staticmethod
+    def _estimate_snapshot_tokens(messages: list) -> int:
+        """Rough tokens in an already-built message list (4 chars ≈ 1 token,
+        plus a small per-message framing allowance)."""
+        total = 0
+        for m in messages:
+            total += len(BubbleDaemon._content_to_text(m.get("content", ""))) // 4 + 8
+        return total
+
+    def _fit_snapshot(self, snapshot: list) -> list:
+        """Trim the oldest non-system messages until the snapshot fits.
+
+        Safety net behind the sleep-pressure thresholds: if a snapshot
+        would still overrun the model's context (plus a generation
+        reserve), the oldest exchanges are dropped from this prompt --
+        never from stored history -- rather than letting OFLM truncate
+        mid-prefill and silently eat the system block. The system
+        message and the most recent exchanges always survive.
+        """
+        limit = max(1024, self._ctx_size - 1024)
+        est = self._estimate_snapshot_tokens(snapshot)
+        dropped = 0
+        while est > limit and len(snapshot) > 3:
+            victim = snapshot[1] if snapshot[0].get("role") == "system" else snapshot[0]
+            est -= self._estimate_snapshot_tokens([victim])
+            snapshot.remove(victim)
+            dropped += 1
+        if dropped:
+            log.warning("Snapshot trimmed by %d oldest message(s) to fit context "
+                        "(~%d tokens > limit %d)", dropped, est, limit)
+        return snapshot
 
     def _check_dream(self, reason: str = "context-pressure") -> None:
         """Trigger a dream pass if warranted."""

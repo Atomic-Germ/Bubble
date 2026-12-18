@@ -618,8 +618,9 @@ class TestTrimHistory:
 
 class TestEstimateTokens:
     def test_empty(self, daemon):
+        # Empty stores still carry the fixed injected overhead of a wake.
         est = daemon._estimate_tokens()
-        assert est == 0
+        assert est == bd.SNAPSHOT_OVERHEAD_TOKENS
 
     def test_basic_history(self, daemon):
         daemon._history = [
@@ -627,26 +628,26 @@ class TestEstimateTokens:
             {"role": "assistant", "content": "hi there!"},
         ]
         est = daemon._estimate_tokens()
-        # 11 + 9 = 20 chars / 4 = 5 tokens
-        assert est == 5
+        # 11 + 9 = 20 chars / 4 = 5 tokens, plus fixed wake overhead
+        assert est == 5 + bd.SNAPSHOT_OVERHEAD_TOKENS
 
     def test_memory_included(self, daemon):
         daemon._memory["fact"] = "a" * 16
         est = daemon._estimate_tokens()
-        # 16 chars / 4 = 4 tokens from memory
-        assert est == 4
+        # 16 chars / 4 = 4 tokens from memory, plus fixed wake overhead
+        assert est == 4 + bd.SNAPSHOT_OVERHEAD_TOKENS
 
     def test_history_and_memory(self, daemon):
         daemon._history = [{"role": "user", "content": "hello"}]  # 5 chars
         daemon._memory["fact"] = "abcde"  # 5 chars
         est = daemon._estimate_tokens()
-        # (5 + 5) / 4 = 2 tokens
-        assert est == 2
+        # (5 + 5) / 4 = 2 tokens, plus fixed wake overhead
+        assert est == 2 + bd.SNAPSHOT_OVERHEAD_TOKENS
 
     def test_no_content_field(self, daemon):
         daemon._history = [{"role": "system"}]
         est = daemon._estimate_tokens()
-        assert est == 0
+        assert est == bd.SNAPSHOT_OVERHEAD_TOKENS
 
 
 # ---------------------------------------------------------------------------

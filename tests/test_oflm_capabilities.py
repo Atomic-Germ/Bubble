@@ -103,7 +103,10 @@ class TestChatTemplateCapabilities:
         # choice wins over the reported context length.
         assert daemon._ctx_size == 8192
 
-    def test_reported_context_length_adopted_without_explicit_ctx(self, daemon, monkeypatch):
+    def test_reported_context_length_caps_but_never_raises(self, daemon, monkeypatch):
+        # The physical context is a ceiling: a larger reported length does
+        # not raise the working size above the configured one, but a
+        # smaller reported length caps it (see test_context_estimate.py).
         monkeypatch.delenv("BUBBLE_CTX")
         self._fake_ps(monkeypatch, {"models": [{
             "name": "some-model",
@@ -111,7 +114,7 @@ class TestChatTemplateCapabilities:
             "context_length": 32768,
         }]})
         daemon._chat_template_capabilities()
-        assert daemon._ctx_size == 32768
+        assert daemon._ctx_size == 8192
         assert daemon._supports_native_tools() is False
 
     def test_lookup_failure_is_the_non_tool_baseline(self, daemon, monkeypatch):

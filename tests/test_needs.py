@@ -162,7 +162,11 @@ class TestBuiltinSleepNeed:
         assert sleep["builtin"] is True
         assert sleep["icon"] == "🌙"
         assert sleep["metric"] == "context"
-        assert sleep["level"] == int(100 * 1000 / daemon._ctx_size)
+        # Full-snapshot estimate: ~1000 tokens of history plus the fixed
+        # injected overhead (protocol/gloss/sections) -- continuity is how
+        # full the next prompt will be, not just stored history.
+        assert sleep["level"] == int(
+            100 * (1000 + bd.SNAPSHOT_OVERHEAD_TOKENS) / daemon._ctx_size)
 
     def test_snapshot_sorted_by_weighted_pressure(self, daemon):
         _create(daemon, "[[BUBBLE:need:quiet_need:importance=10]]")
