@@ -22,6 +22,10 @@ _spec.loader.exec_module(bd)
 def daemon(tmp_path, monkeypatch):
     """A BubbleDaemon with all file paths pointing at a temp directory."""
     monkeypatch.setenv("BUBBLE_CTX", "8192")
+    # Hermetic embeddings: never probe a live OFLM server from tests
+    # (results would depend on server load). Embed-specific tests opt in
+    # by setting _embed_mode/_embed_enabled_* on the instance.
+    monkeypatch.setenv("BUBBLE_EMBEDDINGS_ENABLED", "off")
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(bd, "NEEDS_FILE", tmp_path / "needs.json")
     monkeypatch.setattr(bd, "BIRTH_FILE", tmp_path / "birth.json")

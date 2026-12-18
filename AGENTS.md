@@ -138,7 +138,8 @@ The model can propose identity revisions:
 | `BUBBLE_CTX` | `8192` | Estimated context window size (for dream trigger) |
 | `BUBBLE_EMBEDDINGS_ENABLED` | `auto` | off/auto/on |
 | `BUBBLE_EMBED_MODEL` | `embed-gemma:300m` | Embedding model name |
-| `BUBBLE_EMBED_TIMEOUT` | `3.0` | Embedding API timeout (seconds) |
+| `BUBBLE_EMBED_TIMEOUT` | `10.0` | Embedding API timeout (seconds) |
+| `BUBBLE_DEVICE_SETTLE_SECONDS` | `2.0` | Rest between serialized NPU operations |
 | `BUBBLE_EMBED_MAX_TEXT_CHARS` | `1600` | Max text length for embeddings |
 | `BUBBLE_MEMORY_BACKUP_LIMIT` | `50` | Max memory backup files to retain |
 | `BUBBLE_TIME_POLL_SECONDS` | `15` | Temporal sampling interval |
@@ -227,3 +228,4 @@ The model can propose identity revisions:
 8. **`_prior_context` is auto-managed**: auto-summarization writes it; model cannot read/write it directly.
 9. **Birth interview**: no valid `birth.json` (fresh install, or deleted to be reborn) wipes the previous entity's memory/scratch/needs/history/model avatar and starts a new entity in phase `body`; record `phase` in `birth.json` persists progress, missing phase = pre-interview entity, left `complete`. The daemon thread asks body (avatar description reused), name and pulls — answers land via the ordinary marker parser; no rest question (sleep is built-in) and no self-description question (voiced mind shouldn't overrule the forming whole). Bubble is locked until `CompleteBirth()` (extension Welcome button at `delivery`); watcher re-emits `birthing` status each tick.
 10. **Needs are resident-only interoception**: parsed in `_parse_memory_commands` (resident output), ticked by the watcher heartbeat, persisted to `needs.json` (never `_memory`). `sleep`/`continuity`/`context` ids are reserved for the built-in continuity need (live ctx %), satisfied by the sleep pass — `satisfy`/`drop_need` on them are ignored. Relief applies immediately but is *felt* next wake, when the Needs section drops. The occupant is semi-conscious in sleep: the Needs section is injected into dream/nap prompts and `satisfy`/`drop_need` in sleep output are honoured.
+11. **One NPU, one operation at a time**: OFLM's device state machine refuses overlapping work (`oflm image` during LLM processing dies with `gemm/te_gu: state 8`). All device operations serialize through `_device_section()` (re-entrant, bounded 60s acquire so lock-ordering with `_lock` cannot deadlock), entered at `_post_with_retry`, `_stream_thread` and `_generate_image`, with a settle rest (`BUBBLE_DEVICE_SETTLE_SECONDS`) before the next part. Image generation always rests first.

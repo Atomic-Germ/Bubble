@@ -40,6 +40,39 @@ class TestRemember:
         assert changed
         assert "[user]" in daemon._memory["favorite_color"]
 
+    def test_bare_single_bracket_quoted_remember(self, daemon):
+        # Observed in the wild: a resident model emitted this bare,
+        # single-bracket, quoted form instead of [[BUBBLE:remember:...]].
+        text = 'I feel a lot right now [remember:self:emotions="joyful, excited, curious"]'
+        clean, changed = daemon._parse_memory_commands(text)
+        assert changed
+        assert daemon._memory["emotions"] == "[self] joyful, excited, curious"
+        assert "[remember:" not in clean
+
+    def test_bare_single_bracket_unquoted_remember(self, daemon):
+        text = "Noted [remember:mood=calm] today."
+        clean, changed = daemon._parse_memory_commands(text)
+        assert changed
+        assert daemon._memory["mood"] == "calm"
+
+    def test_proper_syntax_quoted_value_stored_unquoted(self, daemon):
+        text = '[[BUBBLE:remember:self:mood="calm, rested"]]'
+        clean, changed = daemon._parse_memory_commands(text)
+        assert changed
+        assert daemon._memory["mood"] == "[self] calm, rested"
+
+    def test_bare_placeholder_left_untouched(self, daemon):
+        text = "Example: [remember:self:key=value]"
+        clean, changed = daemon._parse_memory_commands(text)
+        assert not changed
+        assert clean == text
+
+    def test_bare_does_not_fire_on_bracketed_prose(self, daemon):
+        text = "I will [remember: to call her] later; see [1] and [a link](http://x)."
+        clean, changed = daemon._parse_memory_commands(text)
+        assert not changed
+        assert clean == text
+
     def test_remember_value_contains_equals(self, daemon):
         text = "[[BUBBLE:remember:self:formula=E=mc^2]]"
         clean, changed = daemon._parse_memory_commands(text)

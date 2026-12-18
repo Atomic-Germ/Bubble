@@ -71,7 +71,7 @@ SUMMARIZE_KEEP_TURNS = 20  # always keep this many recent pairs intact
 MAX_MEMORY_ITEMS_IN_PROMPT = 24
 MEMORY_META_KEY = "_memory_meta"
 DEFAULT_EMBED_MODEL = "embed-gemma:300m"
-DEFAULT_EMBED_TIMEOUT = 3.0
+DEFAULT_EMBED_TIMEOUT = 10.0
 DEFAULT_EMBED_MAX_TEXT_CHARS = 1600
 DEFAULT_SIDE_PORT = 52626  # Default sidecar port (after FastFlowLM)
 DEFAULT_SIDE_MODEL = "local"  # Default sidecar model
@@ -591,7 +591,18 @@ class BubbleDaemon:
             self._dream_images = "off"
         self._image_gen_check_mono = 0.0  # for _image_gen_available caching
         self._image_gen_available_cached = False
-        self._image_gen_lock = threading.Lock()  # serialize oflm image invocations
+        self._image_gen_lock = threading.RLock()  # serialize oflm image invocations
+        # Device serialization: OFLM's one NPU cannot run chat, embeddings
+        # and image generation at once -- overlapping use fails outright
+        # (e.g. `oflm image` during LLM work dies with "gemm/te_gu: state
+        # 8"). Every device operation runs inside _device_section()
+        # (see _post_with_retry / _stream_thread / _generate_image), one
+        # at a time, with a short settle rest before the next part starts.
+        self._device_lock = threading.RLock()
+        self._device_depth = 0
+        self._device_last_end = 0.0
+        self._device_settle = self._get_float_env(
+            "BUBBLE_DEVICE_SETTLE_SECONDS", 2.0, 0.0, 30.0)
         self._image_dir = Path.home() / ".local" / "share" / "bubble" / "images"
         self._avatar_gen = False  # guards against concurrent avatar generation
         self._dreamscapes_ran_today = False  # once per day
@@ -1678,6 +1689,16 @@ class BubbleDaemon:
     #   [[BUBBLE:self:key=value]]
     #   [[BUBBLE:user:key=value]]
     _RE_REMEMBER_ALIAS = re.compile(r'(?<!\[)\[\[BUBBLE:(self|user):([^\]]+)\]\](?!\])')
+    # Bare single-bracket form some models emit instead (observed in the
+    # wild from a resident model):
+    #   [remember:self:emotions="joyful, excited, curious"]
+    #   [remember:key=value]
+    # The literal "remember:" + key= shape keeps ordinary bracketed prose
+    # ([1], markdown links, "[remember to call her]") from matching; value
+    # may be double-quoted or bare.
+    _RE_REMEMBER_BARE = re.compile(
+        r'(?<!\[)\[\s*remember:(?:(self|user):)?([A-Za-z0-9_.\-]+)\s*=\s*'
+        r'(?:\"([^\"]*)\"|([^\]\"]+?))\s*\](?!\])')
     _RE_FORGET   = re.compile(r'(?<!\[)\[\[BUBBLE:forget:([^\]]+)\]\](?!\])')
     # Self-system-prompt: model may rewrite its own identity/values layer.
     # Text may span multiple sentences; ]] is the only terminator.
@@ -1784,6 +1805,11 @@ class BubbleDaemon:
                 key = key.strip()
                 value = value.strip()
 
+            # Models often quote values ("joyful, excited"); the quotes are
+            # syntax, not content -- store the value itself.
+            if len(value) >= 2 and value[0] == value[-1] == '"':
+                value = value[1:-1].strip()
+
             # Prepend source tag so the model can distinguish its own
             # conclusions from things the user stated when reading memory back.
             if source:
@@ -1819,6 +1845,16 @@ class BubbleDaemon:
             apply_remember(source, arg)
             return ""
 
+        def on_remember_bare(m: re.Match) -> str:
+            source = m.group(1)        # "self", "user", or None
+            value = m.group(3) if m.group(3) is not None else (m.group(4) or "")
+            arg = f"{m.group(2)}={value.strip()}"
+            if self._is_placeholder(arg):
+                return m.group(0)  # leave example text untouched
+            parsed_value, tags = self._parse_value_tags(value.strip())
+            apply_remember(source, f"{m.group(2)}={parsed_value}", tags)
+            return ""
+
         def on_forget(m: re.Match) -> str:
             nonlocal changed
             key = m.group(1).strip()
@@ -1836,6 +1872,7 @@ class BubbleDaemon:
 
         clean = self._RE_REMEMBER.sub(on_remember, text)
         clean = self._RE_REMEMBER_ALIAS.sub(on_remember_alias, clean)
+        clean = self._RE_REMEMBER_BARE.sub(on_remember_bare, clean)
         clean = self._RE_FORGET.sub(on_forget, clean)
 
         def on_system(m: re.Match) -> str:
@@ -2549,6 +2586,8 @@ class BubbleDaemon:
         return selected, max(0, len(items) - len(selected))
 
     def _semantic_memory_bonus(self, query_vec: list[float], key: str, value: str) -> int:
+        if not self._embeddings_enabled():
+            return 0
         text = f"{key}\n{value}".strip()
         if not text:
             return 0
@@ -2654,6 +2693,13 @@ class BubbleDaemon:
                         self._embed_task_supported = False
                         log.info("Embedding model %s takes no task prompts; embedding without task_type", self._embed_model)
                     return [float(v) for v in emb]
+            except requests.exceptions.Timeout as exc:
+                # The server is busy (its one NPU queueing chat work ahead
+                # of embeddings); every other candidate shape would queue
+                # behind the same work and time out in turn, so stop here
+                # instead of stacking stalls under the caller's lock.
+                log.debug("Embedding request timed out; skipping remaining shapes: %s", exc)
+                return None
             except Exception as exc:
                 log.debug("Embedding request failed: %s", exc)
         return None
@@ -2988,6 +3034,13 @@ class BubbleDaemon:
         return ok
 
     def _generate_image(self, prompt: str) -> str | None:
+        # Serialized with all other device work, with an unconditional
+        # settle rest first: image generation is the fragile direction
+        # (the NPU state machine refuses it while/just after LLM work).
+        with self._image_gen_lock, self._device_section(settle_first=True):
+            return self._generate_image_locked(prompt)
+
+    def _generate_image_locked(self, prompt: str) -> str | None:
         """Generate an image on demand via the oflm CLI.
 
         Runs `oflm image <model> <prompt> -o <file>` so the image model is only
@@ -3498,9 +3551,63 @@ class BubbleDaemon:
     def _retry_delay(attempt: int, base_delay: float) -> float:
         return min(RETRY_MAX_DELAY, base_delay * (2 ** attempt))
 
+    def _device_section(self, settle_first: bool = False):
+        """Serialize one device operation (chat/embeddings/image) on the NPU.
+
+        OFLM's single NPU serves one operation at a time; overlapping
+        calls fail in the device state machine rather than queueing
+        politely. Operations therefore run one at a time, each followed
+        by a short settle rest before the next begins. Re-entrant: a
+        streaming turn that consults the second voice or draws an image
+        nests sections on the same thread. `settle_first` always rests
+        before starting (image generation, the fragile direction);
+        otherwise the rest is measured from the last operation's end.
+        """
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _section():
+            # Bounded acquire: some callers reach device work while holding
+            # the daemon lock (memory-selection embeddings inside a system
+            # build), and a thread finishing a stream holds the device
+            # while needing that same lock to commit. An unbounded wait
+            # could deadlock the pair; on timeout, proceed unlocked (the
+            # server queues or refuses, as it did before serialization)
+            # rather than stall forever.
+            acquired = self._device_lock.acquire(timeout=60.0)
+            if not acquired:
+                log.warning("Device busy after 60s; proceeding without serialization")
+                yield
+                return
+            try:
+                if settle_first:
+                    if self._device_settle > 0:
+                        time.sleep(self._device_settle)
+                else:
+                    wait = self._device_last_end + self._device_settle - time.monotonic()
+                    if wait > 0:
+                        time.sleep(wait)
+                self._device_depth += 1
+                try:
+                    yield
+                finally:
+                    self._device_depth -= 1
+                    self._device_last_end = time.monotonic()
+            finally:
+                self._device_lock.release()
+
+        return _section()
+
     def _post_with_retry(self, url, payload, timeout,
                          attempts: int = RETRY_ATTEMPTS,
                          base_delay: float = RETRY_BASE_DELAY):
+        with self._device_section():
+            return self._post_with_retry_locked(
+                url, payload, timeout, attempts=attempts, base_delay=base_delay)
+
+    def _post_with_retry_locked(self, url, payload, timeout,
+                                attempts: int = RETRY_ATTEMPTS,
+                                base_delay: float = RETRY_BASE_DELAY):
         """POST JSON with bounded exponential-backoff retry on transient failures."""
         for attempt in range(attempts):
             try:
@@ -3568,6 +3675,19 @@ class BubbleDaemon:
         return "local"
 
     def _stream_thread(
+        self,
+        token: str,
+        messages: list,
+        user_text: str,
+        hardware_state: str,
+    ) -> None:
+        # The whole turn -- stream, any second-voice consult/revision and
+        # any draw -- is one device operation; nothing else (embeddings,
+        # ticks, image generation) touches the NPU concurrently.
+        with self._device_section():
+            self._stream_thread_locked(token, messages, user_text, hardware_state)
+
+    def _stream_thread_locked(
         self,
         token: str,
         messages: list,

@@ -56,6 +56,30 @@ class TestEmbedTask:
         assert payloads and all("task_type" not in p for p in payloads)
 
 
+    def test_embed_timeout_aborts_remaining_candidates(self, daemon):
+        # A read timeout means the server is busy queueing other work;
+        # walking the remaining candidate shapes would just stack more
+        # timeouts (and lock-holding stalls), so the first timeout stops.
+        import bubble_daemon as bd_mod
+        calls = []
+
+        def fake_post(url, payload, timeout, attempts, base_delay):
+            calls.append(payload)
+            raise bd_mod.requests.exceptions.Timeout("read timed out")
+
+        daemon._post_with_retry = fake_post
+        assert daemon._embed_text_raw("hello", task="query") is None
+        assert len(calls) == 1
+
+    def test_embed_default_timeout_is_generous(self, daemon):
+        # OFLM embedding latency is ~1s idle and queues behind chat
+        # generation on the one NPU; the default must clear that queue,
+        # not the old 3s that timed out under load.
+        from conftest import bd
+        assert bd.DEFAULT_EMBED_TIMEOUT == 10.0
+        assert daemon._embed_timeout == bd.DEFAULT_EMBED_TIMEOUT
+
+
 class TestChatTemplateCapabilities:
     def _fake_ps(self, monkeypatch, payload=None, raises=False):
         def fake_get(url, timeout):
