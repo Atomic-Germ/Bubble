@@ -5,6 +5,10 @@ query is a different vector), and a model that declares no task prompts must
 fall back to unprefixed embeddings exactly once, then remember.
 """
 
+import pytest
+
+from conftest import bd
+
 
 class _FakeResponse:
     def __init__(self, ok=True, data=None, status_code=200):
@@ -68,8 +72,78 @@ class TestEmbedTask:
             raise bd_mod.requests.exceptions.Timeout("read timed out")
 
         daemon._post_with_retry = fake_post
-        assert daemon._embed_text_raw("hello", task="query") is None
+        with pytest.raises(bd._EmbedBusy):
+            daemon._embed_text_raw("hello", task="query")
         assert len(calls) == 1
+        # And _embed_text swallows busy into a plain None (no halving).
+        calls.clear()
+        daemon._embed_cache.clear()
+        assert daemon._embed_text("x" * 800, task="query") is None
+        assert len(calls) == 1
+
+    def test_embed_busy_503_aborts_without_halving(self, daemon):
+        # OFLM queue-full 503 was misread as a length refusal: the text
+        # got halved and every candidate shape re-hammered the busy
+        # server. Busy must stop everything after one attempt.
+        import bubble_daemon as bd_mod
+        calls = []
+
+        def fake_post(url, payload, timeout, attempts, base_delay):
+            calls.append(payload)
+            err = bd_mod.requests.exceptions.HTTPError("HTTP 503")
+            err.response = type("R", (), {"status_code": 503})()
+            raise err
+
+        daemon._post_with_retry = fake_post
+        assert daemon._embed_text("x" * 800, task="query") is None
+        assert len(calls) == 1
+        assert calls[0]["input"] == "x" * 800  # never halved
+
+    def test_embed_refused_halves_and_retries(self, daemon):
+        calls = []
+
+        def fake_post(url, payload, timeout, attempts, base_delay):
+            calls.append(payload)
+            if "task_type" in payload:
+                return _FakeResponse(ok=False, status_code=400)
+            if len(payload["input"]) > 100:
+                return _FakeResponse(ok=False, status_code=400)
+            return _embedding_response((0.7,))
+
+        daemon._post_with_retry = fake_post
+        assert daemon._embed_text("x" * 400, task="query") == [0.7]
+        inputs = [len(p["input"]) for p in calls if "task_type" not in p]
+        assert inputs[0] > inputs[-1]  # halved until accepted
+
+    def test_hashing_fallback_when_endpoint_unavailable(self, daemon, monkeypatch):
+        daemon._embed_mode = "auto"
+        daemon._embed_enabled_checked = False
+        monkeypatch.setattr(daemon, "_embed_text_raw", lambda text, task=None: None)
+        assert daemon._embeddings_enabled() is True
+        assert daemon._embed_hash_mode is True
+
+        vec = daemon._embed_text("dawn light on skin")
+        assert vec is not None and len(vec) == 384
+        assert daemon._embed_text("dawn light on skin") == vec  # deterministic
+        assert daemon._embed_text("quantum chromodynamics") != vec
+
+    def test_vectors_persist_across_daemon_instances(self, daemon):
+        calls = []
+
+        def fake_post(url, payload, timeout, attempts, base_delay):
+            calls.append(payload)
+            return _embedding_response((0.4, 0.5))
+
+        daemon._post_with_retry = fake_post
+        assert daemon._embed_text("persist me", task="query") == [0.4, 0.5]
+        daemon._save_embed_cache()
+        assert bd.EMBED_CACHE_FILE.exists()
+
+        other = bd.BubbleDaemon()
+        other._post_with_retry = fake_post
+        calls.clear()
+        assert other._embed_text("persist me", task="query") == [0.4, 0.5]
+        assert calls == []  # served from the persistent vector cache
 
     def test_embed_default_timeout_is_generous(self, daemon):
         # OFLM embedding latency is ~1s idle and queues behind chat

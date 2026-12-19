@@ -146,11 +146,11 @@ AVATAR_PROMPT_WRAPPER = (
     "A character reference sheet in a cute chibi style: a single square image "
     "divided into a strict 2x2 grid of four equal square panes, with no gaps, "
     "no borders and no text. Draw the SAME character consistently in every pane. "
-    "Top-left pane: the character bright and excited, eyes sparkling, joyful energy. "
+    "Top-left pane: the character bright and excited, eyes sparkling, joyful energy, maybe blushing. "
     "Top-right pane: the character asleep and dreaming, eyes closed, peaceful and cozy. "
     "Bottom-left pane: the character neutral and calm, relaxed resting expression. "
-    "Bottom-right pane: the character thoughtful, hand to chin, quietly pondering. "
-    "Soft even lighting, simple clean background, chibi proportions, expressive face. "
+    "Bottom-right pane: the character thoughtful, hand to chin, pondering. "
+    "Soft lighting, simple clean background, cute, chibi proportions, 3d, very expressive face. "
     "The character to draw: {description}. "
     "Do not add captions, labels or extra panels."
 )
@@ -231,6 +231,10 @@ def _get_side_model() -> str:
 
 # JSON file that persists named facts across sessions.
 MEMORY_FILE  = Path.home() / ".local" / "share" / "bubble" / "memory.json"
+# Persistent embedding vectors, keyed by embedder:task:text-hash. Embed
+# each text once (Arthur/cathedral pattern: vectors are stored, not
+# recomputed against a contended server on every wake).
+EMBED_CACHE_FILE = Path.home() / ".local" / "share" / "bubble" / "embeddings-cache.json"
 # JSON file that persists the resident model's self-defined needs (felt state).
 # Separate from memory.json on purpose: needs are interoception, not facts,
 # and _memory's relevance selection / meta bookkeeping must not rank them.
@@ -281,6 +285,17 @@ def _ensure_session_bus_address() -> None:
 # (she loses the beginning of her own instructions -- dissociation by
 # plumbing). Calibrated to the built system content (~9-10k chars).
 SNAPSHOT_OVERHEAD_TOKENS = 2400
+
+
+class _EmbedBusy(Exception):
+    """Embedding backend is occupied (queue full / timed out): stop, do not
+    retry other shapes or halve the text -- the refusal is about load,
+    not about the input."""
+
+
+class _EmbedRefused(Exception):
+    """Embedding backend refused this input (length/model): halving the
+    text and retrying is the right response."""
 
 # Estimated context window size (tokens).  Override with BUBBLE_CTX env var.
 # Used only for the context-pressure dream trigger; not sent to the model.
@@ -534,8 +549,10 @@ class BubbleDaemon:
         )
         self._embed_enabled_checked = False
         self._embed_enabled_runtime = False
-        self._embed_cache: dict[str, list[float]] = {}
+        self._embed_cache: dict[str, list[float]] = self._load_embed_cache()
         self._embed_lock = threading.Lock()
+        self._embed_hash_mode = False  # local hashing fallback (auto mode)
+        self._embed_cache_last_save = 0.0
         # Learned from the server: OFLM refuses task_type for embedding models
         # that declare no task prompts, so a refusal disables it for good
         # rather than re-trying a request shape that can never succeed.
@@ -2620,16 +2637,79 @@ class BubbleDaemon:
             return self._embed_enabled_runtime
 
         self._embed_enabled_checked = True
-        probe = self._embed_text_raw("bubble embeddings probe")
+        try:
+            probe = self._embed_text_raw("bubble embeddings probe")
+        except (_EmbedBusy, _EmbedRefused):
+            probe = None
         self._embed_enabled_runtime = probe is not None
 
         if self._embed_enabled_runtime:
             log.info("Embeddings enabled with model %s", self._embed_model)
+        elif self._embed_mode == "auto":
+            # Arthur's pattern: a local hashing embedder needs no server
+            # and cannot be refused by a busy NPU. Chosen once, here at
+            # load, so query and document vectors always come from the
+            # same embedder and stay comparable.
+            self._embed_hash_mode = True
+            self._embed_enabled_runtime = True
+            log.info("Embeddings endpoint unavailable; using local hashing embeddings")
         else:
             level = logging.WARNING if self._embed_mode == "on" else logging.INFO
             log.log(level, "Embeddings unavailable; continuing without semantic recall")
 
         return self._embed_enabled_runtime
+
+    @staticmethod
+    def _hash_embed(text: str, dim: int = 384) -> list[float]:
+        """Deterministic signed hashing vectorizer (Arthur's fallback).
+
+        Pure stdlib: blake2b token hashes sprinkled into a fixed-dim
+        vector, L2-normalized. Lexical rather than neural -- it measures
+        token overlap in a kernel-shaped space, which is exactly the
+        graceful degradation wanted when the neural embedder is busy.
+        """
+        vec = [0.0] * dim
+        for tok in re.findall(r"[a-z0-9']+", (text or "").lower()):
+            h = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
+            idx = int.from_bytes(h[:4], "little") % dim
+            vec[idx] += 1.0 if h[4] % 2 == 0 else -1.0
+        norm = math.sqrt(sum(v * v for v in vec))
+        if norm > 0:
+            vec = [v / norm for v in vec]
+        return vec
+
+    @staticmethod
+    def _load_embed_cache() -> dict[str, list[float]]:
+        try:
+            if EMBED_CACHE_FILE.exists():
+                data = json.loads(EMBED_CACHE_FILE.read_text())
+                if isinstance(data, dict):
+                    return {str(k): [float(x) for x in v]
+                            for k, v in data.items() if isinstance(v, list)}
+        except Exception as exc:
+            log.warning("Could not load embedding cache: %s", exc)
+        return {}
+
+    def _save_embed_cache(self) -> None:
+        """Persist vectors (throttled, atomic). Caller need not hold a lock;
+        the snapshot is taken under _embed_lock."""
+        now = time.monotonic()
+        if now - self._embed_cache_last_save < 10.0:
+            return
+        self._embed_cache_last_save = now
+        with self._embed_lock:
+            items = list(self._embed_cache.items())
+        if len(items) > 4000:  # keep the file bounded; newest wins
+            items = items[-4000:]
+        payload = json.dumps(
+            {k: [round(x, 6) for x in v] for k, v in items})
+        try:
+            EMBED_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = EMBED_CACHE_FILE.with_suffix(".tmp")
+            tmp.write_text(payload)
+            tmp.replace(EMBED_CACHE_FILE)
+        except OSError as exc:
+            log.debug("Could not save embedding cache: %s", exc)
 
     def _embed_text(self, text: str, task: str = "query") -> list[float] | None:
         clean = (text or "").strip()
@@ -2640,27 +2720,50 @@ class BubbleDaemon:
 
         # The task changes the vector (a document embedded as a query is
         # silently a different, worse vector), so it is part of the identity.
-        cache_key = f"{self._embed_model}:{task}:{hashlib.sha1(clean.encode('utf-8', 'ignore')).hexdigest()}"
+        def _key_for(t: str) -> str:
+            digest = hashlib.sha1(t.encode("utf-8", "ignore")).hexdigest()
+            prefix = "hashing" if self._embed_hash_mode else self._embed_model
+            return f"{prefix}:{task}:{digest}"
+
+        cache_key = _key_for(clean)
         with self._embed_lock:
             cached = self._embed_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        vec = self._embed_text_raw(clean, task=task)
-        # The embedding design has a fixed sequence length (bge-small: 64
-        # tokens); a long memory text is refused with HTTP 500, not truncated.
-        # Halve and retry -- a shorter embedding beats none, and the refusal
-        # is deterministic, so retrying the same text only wastes the turn.
-        while vec is None and len(clean) > 160:
-            clean = clean[: len(clean) // 2]
-            log.info("Embedding refused at %d chars; retrying halved (%d chars)",
-                     len(clean) * 2, len(clean))
-            vec = self._embed_text_raw(clean, task=task)
+        if self._embed_hash_mode:
+            vec = self._hash_embed(clean)
+            with self._embed_lock:
+                self._embed_cache[cache_key] = vec
+            return vec
+
+        # Only a genuine refusal (the input is too long for the embedder)
+        # earns a halving retry. Busy (queue full / timed out) must not:
+        # halving then re-hammering a contended server is how a momentary
+        # queue-full became a stream of "refused at N chars" logs.
+        while True:
+            try:
+                vec = self._embed_text_raw(clean, task=task)
+                break
+            except _EmbedBusy:
+                return None
+            except _EmbedRefused:
+                if len(clean) <= 160:
+                    return None
+                log.info("Embedding refused at %d chars; retrying halved (%d chars)",
+                         len(clean), len(clean) // 2)
+                clean = clean[: len(clean) // 2]
+                cache_key = _key_for(clean)
+                with self._embed_lock:
+                    cached = self._embed_cache.get(cache_key)
+                if cached is not None:
+                    return cached
         if vec is None:
             return None
 
         with self._embed_lock:
             self._embed_cache[cache_key] = vec
+        self._save_embed_cache()
         return vec
 
     def _embed_text_raw(self, text: str, task: str | None = None) -> list[float] | None:
@@ -2681,15 +2784,21 @@ class BubbleDaemon:
         task_refused = False
         for payload in candidates:
             try:
-                # Embeddings are auxiliary: retry, but with a short cooldown so a
-                # missing backend doesn't stall memory selection.
+                # One attempt: a busy server (queue full) will not drain
+                # in a 0.2s backoff, and each retry is a stall under the
+                # caller's lock. Busy aborts the whole call (see below).
                 r = self._post_with_retry(
                     url, payload, timeout=self._embed_timeout,
-                    attempts=2, base_delay=0.2,
+                    attempts=1, base_delay=0.2,
                 )
                 if not r.ok:
                     if "task_type" in payload:
                         task_refused = True
+                        continue
+                    if getattr(r, "status_code", None) == 400:
+                        # Refused this input (too long / bad shape), as
+                        # opposed to a task-prompt refusal handled above.
+                        raise _EmbedRefused(f"HTTP 400 for {len(text)} chars")
                     continue
                 data = r.json()
                 arr = data.get("data") or []
@@ -2711,7 +2820,21 @@ class BubbleDaemon:
                 # behind the same work and time out in turn, so stop here
                 # instead of stacking stalls under the caller's lock.
                 log.debug("Embedding request timed out; skipping remaining shapes: %s", exc)
-                return None
+                raise _EmbedBusy(str(exc)) from exc
+            except requests.exceptions.HTTPError as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status == 503:
+                    # OFLM queue full: busy, not refused. Stop entirely --
+                    # no candidate walk, no halving in the caller.
+                    log.debug("Embedding server busy (503); skipping remaining shapes")
+                    raise _EmbedBusy(str(exc)) from exc
+                if status == 500:
+                    # Some embedders refuse over-long input with a 500
+                    # (fixed sequence length); halving is right for those.
+                    raise _EmbedRefused(str(exc)) from exc
+                log.debug("Embedding request failed: %s", exc)
+            except _EmbedRefused:
+                raise
             except Exception as exc:
                 log.debug("Embedding request failed: %s", exc)
         return None
@@ -2721,8 +2844,8 @@ class BubbleDaemon:
 
         Fetched once from /api/ps (which lists the chat model only because it
         is loaded and probed). Any failure leaves the baseline empty dict:
-        assume the model is meant for nothing in particular. An explicit
-        BUBBLE_CTX still wins over the context length OFLM reports.
+        assume the model is meant for nothing in particular. The reported
+        context length caps the working size (see _get_ctx_size).
         """
         if self._chat_caps_checked:
             return self._chat_caps
@@ -3590,7 +3713,7 @@ class BubbleDaemon:
             # could deadlock the pair; on timeout, proceed unlocked (the
             # server queues or refuses, as it did before serialization)
             # rather than stall forever.
-            acquired = self._device_lock.acquire(timeout=60.0)
+            acquired = self._device_lock.acquire(timeout=120.0)
             if not acquired:
                 log.warning("Device busy after 60s; proceeding without serialization")
                 yield
@@ -3629,8 +3752,12 @@ class BubbleDaemon:
             try:
                 resp = requests.post(url, json=payload, timeout=timeout)
                 if resp.status_code >= 500:
+                    # Keep the response attached so callers can tell a
+                    # busy 503 (queue full) from a 500 (refused input).
+                    err = requests.exceptions.HTTPError(
+                        f"HTTP {resp.status_code}", response=resp)
                     resp.close()
-                    raise requests.exceptions.HTTPError(f"HTTP {resp.status_code}")
+                    raise err
                 return resp
             except Exception as exc:
                 if attempt + 1 >= attempts:

@@ -30,6 +30,7 @@ def daemon(tmp_path, monkeypatch):
     monkeypatch.setattr(bd, "NEEDS_FILE", tmp_path / "needs.json")
     monkeypatch.setattr(bd, "BIRTH_FILE", tmp_path / "birth.json")
     monkeypatch.setattr(bd, "MEMORY_FILE", tmp_path / "memory.json")
+    monkeypatch.setattr(bd, "EMBED_CACHE_FILE", tmp_path / "embeddings-cache.json")
     monkeypatch.setattr(bd, "MEMORY_BACKUP_DIR", tmp_path / "memory-backups")
     monkeypatch.setattr(bd, "SCRATCH_FILE", tmp_path / "scratch.json")
     monkeypatch.setattr(bd, "SYSTEM_PROMPT_FILE", tmp_path / "system_prompt.txt")
