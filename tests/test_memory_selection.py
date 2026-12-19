@@ -241,12 +241,22 @@ class TestSelectRelevantMemory:
 class TestSemanticMemoryBonus:
     """Test the additive semantic score from cosine similarity."""
 
-    def test_disabled_embeddings_returns_zero(self, daemon):
+    def test_off_mode_uses_hashing_without_network(self, daemon, monkeypatch):
+        # Embeddings are not optional: "off" selects the local hashing
+        # embedder, which needs no server and is fully deterministic.
         daemon._embed_mode = "off"
-        daemon._embed_enabled_checked = True
-        daemon._embed_enabled_runtime = False
-        bonus = daemon._semantic_memory_bonus([0.1] * 10, "key", "value")
-        assert bonus == 0
+        daemon._embed_enabled_checked = False
+        daemon._embed_hash_mode = False
+
+        def _no_network(*a, **k):
+            raise AssertionError("hashing mode must not call the embedder endpoint")
+
+        monkeypatch.setattr(daemon, "_embed_text_raw", _no_network)
+        assert daemon._embeddings_enabled() is True
+        assert daemon._embed_hash_mode is True
+        qvec = daemon._hash_embed("dawn light")
+        bonus = daemon._semantic_memory_bonus(qvec, "dawn", "light on skin")
+        assert bonus > 0
 
     def test_positive_similarity_returns_bonus(self, daemon, monkeypatch):
         query_vec = [0.5, 0.5]
@@ -473,9 +483,12 @@ class TestBuildSystemContent:
 class TestEmbeddingsEnabled:
     """Test the runtime discovery of embedding availability."""
 
-    def test_off_mode_returns_false(self, daemon):
+    def test_off_mode_uses_hashing(self, daemon):
+        # Embeddings are not optional: "off" selects the local embedder.
         daemon._embed_mode = "off"
-        assert daemon._embeddings_enabled() is False
+        daemon._embed_enabled_checked = False
+        assert daemon._embeddings_enabled() is True
+        assert daemon._embed_hash_mode is True
 
     def test_on_mode_probes_on_first_call(self, daemon, monkeypatch):
         daemon._embed_mode = "on"
@@ -501,8 +514,11 @@ class TestEmbeddingsEnabled:
         daemon._embeddings_enabled()
         assert probe_count[0] == 1  # probed only once
 
-    def test_on_mode_unavailable_warns(self, daemon, monkeypatch):
+    def test_on_mode_unavailable_falls_back_to_hashing(self, daemon, monkeypatch):
+        # "on" is a preference, not a requirement: semantic recall stays
+        # available via the local hashing embedder when OFLM is down.
         daemon._embed_mode = "on"
         daemon._embed_enabled_checked = False
         monkeypatch.setattr(daemon, "_embed_text_raw", lambda t: None)
-        assert daemon._embeddings_enabled() is False
+        assert daemon._embeddings_enabled() is True
+        assert daemon._embed_hash_mode is True

@@ -6,7 +6,7 @@ Wants=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/opt/openflowlm/bin/oflm serve $BUBBLE_MODEL -e 1 --embeddingmodel $BUBBLE_EMBED_MODEL --pmode turbo --preemption 1 --prefill-chunk-len 1024 --q-len 2 
+ExecStart=/opt/openflowlm/bin/oflm serve $BUBBLE_MODEL --pmode turbo --preemption 0 --prefill-chunk-len 1024 --q-len 1
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

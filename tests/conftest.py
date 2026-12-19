@@ -31,6 +31,8 @@ def daemon(tmp_path, monkeypatch):
     monkeypatch.setattr(bd, "BIRTH_FILE", tmp_path / "birth.json")
     monkeypatch.setattr(bd, "MEMORY_FILE", tmp_path / "memory.json")
     monkeypatch.setattr(bd, "EMBED_CACHE_FILE", tmp_path / "embeddings-cache.json")
+    monkeypatch.setattr(bd, "BIRTH_ANCHOR_FILE", tmp_path / "birth-anchor.json")
+    monkeypatch.setattr(bd, "IMPRESSIONS_FILE", tmp_path / "impressions.json")
     monkeypatch.setattr(bd, "MEMORY_BACKUP_DIR", tmp_path / "memory-backups")
     monkeypatch.setattr(bd, "SCRATCH_FILE", tmp_path / "scratch.json")
     monkeypatch.setattr(bd, "SYSTEM_PROMPT_FILE", tmp_path / "system_prompt.txt")
@@ -49,4 +51,10 @@ def daemon(tmp_path, monkeypatch):
 
     d = bd.BubbleDaemon()
     d._lock = threading.Lock()
+    # Semantics are always on in production (hashing at minimum); tests
+    # start from the lexical-only state and opt in explicitly when they
+    # exercise embeddings.
+    d._embed_enabled_checked = True
+    d._embed_enabled_runtime = False
+    d._embed_hash_mode = False
     yield d

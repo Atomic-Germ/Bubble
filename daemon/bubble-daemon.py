@@ -235,6 +235,19 @@ MEMORY_FILE  = Path.home() / ".local" / "share" / "bubble" / "memory.json"
 # each text once (Arthur/cathedral pattern: vectors are stored, not
 # recomputed against a contended server on every wake).
 EMBED_CACHE_FILE = Path.home() / ".local" / "share" / "bubble" / "embeddings-cache.json"
+# Birth anchor: the vector of the entity's first description of its own
+# form, taken at birth and kept as_instinct -- geometry, not notes. See
+# _maybe_compute_birth_anchor.
+BIRTH_ANCHOR_FILE = Path.home() / ".local" / "share" / "bubble" / "birth-anchor.json"
+# Deterministic impressions: strong gist-level traces (vector + a few
+# attached words) promoted by counted heuristics from later learning.
+# Direct full recall rarely exists; strong impressions often do.
+IMPRESSIONS_FILE = Path.home() / ".local" / "share" / "bubble" / "impressions.json"
+IMPRESSION_SELECT_THRESHOLD = 3
+IMPRESSION_FADE_SECONDS = 7 * 86400
+IMPRESSION_RECALL_THRESHOLD = 0.55
+ANCHOR_ALIGN_THRESHOLD = 0.5
+BIRTH_ANCHOR_BONUS_MAX = 2
 # JSON file that persists the resident model's self-defined needs (felt state).
 # Separate from memory.json on purpose: needs are interoception, not facts,
 # and _memory's relevance selection / meta bookkeeping must not rank them.
@@ -553,6 +566,13 @@ class BubbleDaemon:
         self._embed_lock = threading.Lock()
         self._embed_hash_mode = False  # local hashing fallback (auto mode)
         self._embed_cache_last_save = 0.0
+        self._birth_anchor: dict | None = self._load_birth_anchor()
+        self._birth_anchor_pending = False
+        self._birth_anchor_last_try = 0.0
+        self._anchor_validated = False
+        self._impressions: list[dict] = self._load_impressions()
+        self._impressions_validated = False
+        self._impression_counts: dict[str, int] = {}
         # Learned from the server: OFLM refuses task_type for embedding models
         # that declare no task prompts, so a refusal disables it for good
         # rather than re-trying a request shape that can never succeed.
@@ -1490,7 +1510,8 @@ class BubbleDaemon:
         entity's, and stay.
         """
         log.warning("No valid birth record; wiping previous entity state for a new birth")
-        for path in (MEMORY_FILE, SCRATCH_FILE, NEEDS_FILE, HISTORY_FILE, MODEL_AVATAR_FILE):
+        for path in (MEMORY_FILE, SCRATCH_FILE, NEEDS_FILE, HISTORY_FILE, MODEL_AVATAR_FILE,
+                     BIRTH_ANCHOR_FILE, IMPRESSIONS_FILE, EMBED_CACHE_FILE):
             try:
                 path.unlink(missing_ok=True)
             except OSError as exc:
@@ -1502,7 +1523,9 @@ class BubbleDaemon:
             BIRTH_FILE.parent.mkdir(parents=True, exist_ok=True)
             tmp = BIRTH_FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps(
-                {"born_at": self._born_at, "phase": self._birth_phase}, indent=2))
+                {"born_at": self._born_at, "phase": self._birth_phase,
+                 "anchor_pending": bool(getattr(self, "_birth_anchor_pending", False))},
+                indent=2))
             tmp.replace(BIRTH_FILE)
         except OSError as exc:
             log.error("Failed to save birth file: %s", exc)
@@ -1549,6 +1572,7 @@ class BubbleDaemon:
                 born = float(data.get("born_at", 0.0))
                 if born > 0:
                     self._birth_phase = str(data.get("phase") or "complete")
+                    self._birth_anchor_pending = bool(data.get("anchor_pending", False))
                     return born
         except Exception as exc:
             log.warning("Could not load birth file: %s", exc)
@@ -1557,6 +1581,262 @@ class BubbleDaemon:
         self._birth_phase = "body" if self._birth_interview_enabled else "complete"
         self._save_birth()
         return born
+
+    @staticmethod
+    def _load_birth_anchor() -> dict | None:
+        try:
+            if BIRTH_ANCHOR_FILE.exists():
+                data = json.loads(BIRTH_ANCHOR_FILE.read_text())
+                if isinstance(data, dict) and isinstance(data.get("vector"), list) and data["vector"]:
+                    return data
+        except Exception as exc:
+            log.warning("Could not load birth anchor: %s", exc)
+        return None
+
+    @staticmethod
+    def _load_impressions() -> list[dict]:
+        try:
+            if IMPRESSIONS_FILE.exists():
+                data = json.loads(IMPRESSIONS_FILE.read_text())
+                if isinstance(data, list):
+                    return [e for e in data if isinstance(e, dict) and e.get("vector")]
+        except Exception as exc:
+            log.warning("Could not load impressions: %s", exc)
+        return []
+
+    def _current_embedder_id(self) -> str:
+        return "hashing" if getattr(self, "_embed_hash_mode", False) else self._embed_model
+
+    def _active_anchor_vec(self) -> list[float] | None:
+        """The birth anchor vector if it was made by the current embedder.
+
+        Vector-only by design: instincts cannot be re-derived from notes
+        that were never kept, so an embedder mismatch discards the anchor
+        rather than letting incomparable geometry bias recall.
+        """
+        anchor = getattr(self, "_birth_anchor", None)
+        if not anchor:
+            return None
+        if not self._anchor_validated:
+            self._anchor_validated = True
+            self._embeddings_enabled()
+            if anchor.get("embedder") != self._current_embedder_id():
+                log.info("Birth anchor dropped: made by %s, current embedder is %s",
+                         anchor.get("embedder"), self._current_embedder_id())
+                self._birth_anchor = None
+                return None
+        vec = anchor.get("vector")
+        return [float(x) for x in vec] if vec else None
+
+    def _anchor_bonus(self, item_vec: list[float] | None) -> int:
+        """Small gravity toward the birth self-image (instinct, not a rule)."""
+        if not item_vec:
+            return 0
+        anchor_vec = self._active_anchor_vec()
+        if not anchor_vec:
+            return 0
+        sim = self._cosine_similarity(anchor_vec, item_vec)
+        return int(round(max(0.0, sim) * BIRTH_ANCHOR_BONUS_MAX))
+
+    @staticmethod
+    def _anchor_tags(text: str) -> list[str]:
+        """One or two keywords from an answer -- a familiarity tag, not content."""
+        stop = {"imagine", "describe", "yourself", "physical", "form", "first",
+                "person", "sentences", "three", "short", "concrete", "silhouette",
+                "with", "from", "that", "this", "have", "will", "your", "what",
+                "when", "into", "over", "under", "then", "them", "they", "would",
+                "could", "should", "like", "just", "very", "eyes"}  # eyes: prompt word, not portrait
+        counts: dict[str, int] = {}
+        for tok in re.findall(r"[a-z][a-z0-9']{3,}", (text or "").lower()):
+            if tok not in stop:
+                counts[tok] = counts.get(tok, 0) + 1
+        ranked = sorted(counts, key=lambda t: (-counts[t], -len(t), t))
+        return ranked[:2]
+
+    def _birth_body_text(self) -> str | None:
+        """The body-stage conversation from history (question + answer)."""
+        with self._lock:
+            hist = list(self._history)
+        for i, m in enumerate(hist):
+            content = str(m.get("content", ""))
+            if m.get("role") == "user" and content.startswith("[This is a birth.") \
+                    and "physical form" in content:
+                if i + 1 < len(hist) and hist[i + 1].get("role") == "assistant":
+                    return content + "\n" + str(hist[i + 1].get("content", ""))
+                return None
+        return None
+
+    def _maybe_compute_birth_anchor(self, source_text: str | None = None) -> bool:
+        """Embed the birth body conversation once; keep only the vector.
+
+        Called right after the body stage lands -- before delivery, so
+        the self-image exists before anyone beholds her. A busy embedder
+        defers: pending is persisted and retried at idle moments (the
+        watcher calls this while pending), never blocking labor.
+        """
+        if getattr(self, "_birth_anchor", None):
+            self._birth_anchor_pending = False
+            return True
+        text = source_text or self._birth_body_text()
+        if not text:
+            self._birth_anchor_pending = False
+            self._save_birth()
+            return False
+        self._birth_anchor_last_try = time.monotonic()
+        if not self._embeddings_enabled():
+            return False
+        vec = self._embed_text(text, task="document")
+        if not vec:
+            self._birth_anchor_pending = True
+            self._save_birth()
+            log.info("Birth anchor pending (embedder busy); will retry when idle")
+            return False
+        anchor = {
+            "vector": [round(float(x), 6) for x in vec],
+            "embedder": self._current_embedder_id(),
+            "tags": self._anchor_tags(text),
+            "created_at": round(time.time(), 3),
+        }
+        try:
+            BIRTH_ANCHOR_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = BIRTH_ANCHOR_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(anchor, indent=2))
+            tmp.replace(BIRTH_ANCHOR_FILE)
+        except OSError as exc:
+            log.warning("Could not save birth anchor: %s", exc)
+            self._birth_anchor_pending = True
+            self._save_birth()
+            return False
+        self._birth_anchor = anchor
+        self._anchor_validated = True
+        self._birth_anchor_pending = False
+        self._save_birth()
+        log.info("Birth anchor embedded (embedder=%s, tags=%s)",
+                 anchor["embedder"], anchor["tags"])
+        return True
+
+    def _save_impressions(self) -> None:
+        try:
+            IMPRESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = IMPRESSIONS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._impressions, indent=2))
+            tmp.replace(IMPRESSIONS_FILE)
+        except OSError as exc:
+            log.debug("Could not save impressions: %s", exc)
+
+    def _active_impressions(self) -> list[dict]:
+        """Impressions made by the current embedder (validated once)."""
+        if not self._impressions_validated:
+            self._impressions_validated = True
+            self._embeddings_enabled()
+            current = self._current_embedder_id()
+            kept = [e for e in self._impressions if e.get("embedder") == current]
+            if len(kept) != len(self._impressions):
+                log.info("Dropped %d impression(s) from a different embedder",
+                         len(self._impressions) - len(kept))
+                self._impressions = kept
+        return self._impressions
+
+    def _promote_impression(self, key: str, text: str, source: str) -> bool:
+        """Record or reinforce a deterministic impression for a memory item.
+
+        Heuristic, counted, no model judgement: items repeatedly selected
+        into prompts, or kept through a dream, earn a strong gist trace --
+        vector plus a few attached words, never the full text.
+        """
+        if not key or key.startswith("_"):
+            return False
+        now = time.time()
+        for entry in self._impressions:
+            if entry.get("key") == key:
+                entry["last_reinforced"] = now
+                entry["reinforcements"] = int(entry.get("reinforcements", 1)) + 1
+                self._save_impressions()
+                return True
+        if not self._embeddings_enabled():
+            return False
+        vec = self._embed_text(text, task="document")
+        if not vec:
+            return False
+        words = self._anchor_tags(text)[:3] or [key]
+        self._impressions.append({
+            "key": key,
+            "words": words,
+            "vector": [round(float(x), 6) for x in vec],
+            "embedder": self._current_embedder_id(),
+            "first_seen": now,
+            "last_reinforced": now,
+            "reinforcements": 1,
+            "source": source,
+        })
+        self._save_impressions()
+        log.info("Impression promoted for %r (source=%s)", key, source)
+        return True
+
+    def _note_memory_selected(self, selected: list[tuple[str, str]]) -> None:
+        """Deterministic promotion accounting, called under the daemon lock
+        by memory selection: an item selected into enough distinct wakes
+        earns an impression."""
+        for key, value in selected:
+            if key.startswith("_"):
+                continue
+            count = self._impression_counts.get(key, 0) + 1
+            self._impression_counts[key] = count
+            if count >= IMPRESSION_SELECT_THRESHOLD:
+                self._promote_impression(key, f"{key}\n{value}", "memory")
+
+    def _prune_impressions(self) -> None:
+        """Fade unreinforced impressions; anchor-aligned ones persist."""
+        if not self._impressions:
+            return
+        now = time.time()
+        anchor_vec = self._active_anchor_vec()
+        kept = []
+        for entry in self._active_impressions():
+            fresh = now - float(entry.get("last_reinforced", now)) <= IMPRESSION_FADE_SECONDS
+            aligned = bool(anchor_vec and entry.get("vector") and
+                           self._cosine_similarity(anchor_vec, entry["vector"])
+                           >= ANCHOR_ALIGN_THRESHOLD)
+            if fresh or aligned:
+                kept.append(entry)
+        kept = sorted(kept, key=lambda e: float(e.get("last_reinforced", 0)),
+                      reverse=True)[:200]
+        if len(kept) != len(self._impressions):
+            log.info("Impressions pruned: %d -> %d", len(self._impressions), len(kept))
+            self._impressions = kept
+            self._save_impressions()
+
+    def _familiar_impressions_section(self, context: dict, message: str) -> str:
+        """Gist-level recall: attached words only, no episode, no full text."""
+        entries = self._active_impressions()
+        if not entries or not self._embeddings_enabled():
+            return ""
+        parts = [p for p in [(message or "").strip(),
+                             str((context or {}).get("window", "")).strip()] if p]
+        if not parts:
+            return ""
+        qvec = self._embed_text("\n".join(parts), task="query")
+        if not qvec:
+            return ""
+        scored = []
+        for entry in entries:
+            vec = entry.get("vector")
+            if not vec:
+                continue
+            sim = self._cosine_similarity(qvec, vec)
+            if sim >= IMPRESSION_RECALL_THRESHOLD:
+                scored.append((sim, entry))
+        if not scored:
+            return ""
+        scored.sort(key=lambda t: -t[0])
+        now = time.time()
+        lines = ["--- Familiar things ---"]
+        for _sim, entry in scored[:3]:
+            entry["last_reinforced"] = now
+            entry["reinforcements"] = int(entry.get("reinforcements", 1)) + 1
+            lines.append("- " + ", ".join(entry.get("words") or [entry.get("key", "")]))
+        self._save_impressions()
+        return "\n".join(lines)
 
     def _birth_ask(self, question: str) -> tuple[str, dict | None, bool]:
         """Ask one birth-interview question; return (clean answer, avatar request, memory changed).
@@ -1646,12 +1926,18 @@ class BubbleDaemon:
                 if description:
                     self._handle_avatar_request(
                         {"action": "create", "description": description})
+                    # Instinct before story: embed the body conversation
+                    # now -- before delivery, before she is beheld. Only
+                    # the vector (and a dormant keyword tag) is kept.
+                    self._maybe_compute_birth_anchor(f"{question}\n{description}")
                 else:
                     log.info("Birth body stage: no usable description; avatar deferred")
             elif avatar_request:
                 self._handle_avatar_request(avatar_request)
             self._set_birth_phase(BIRTH_PHASE_AFTER[stage])
             log.info("Birth stage %r done; phase=%s", stage, self._birth_phase)
+        if getattr(self, "_birth_anchor_pending", False):
+            self._maybe_compute_birth_anchor()
         if self._birth_phase == "delivery":
             self._set_status("birthing", "awaiting-delivery")
             log.info("Birth interview complete; awaiting delivery (CompleteBirth)")
@@ -2556,11 +2842,15 @@ class BubbleDaemon:
                 m = meta.get(k, {})
                 recency = self._recency_score(m.get("updated_at", ""), now)
                 semantic = 0
+                anchor_bonus = 0
                 if query_vec is not None:
                     semantic = self._semantic_memory_bonus(query_vec, k, v)
-                ranked.append((semantic + recency, semantic, -idx, k, v))
+                    anchor_bonus = self._anchor_bonus(
+                        self._embed_text(f"{k}\n{v}", task="document"))
+                ranked.append((semantic + anchor_bonus + recency, semantic, -idx, k, v))
             ranked.sort(reverse=True)
             selected = [(k, v) for _s, _sem, _i, k, v in ranked[:limit]]
+            self._note_memory_selected(selected)
             return selected, max(0, len(items) - len(selected))
 
         scored: list[tuple[int, int, str, str]] = []
@@ -2603,6 +2893,8 @@ class BubbleDaemon:
             if query_vec is not None:
                 semantic = self._semantic_memory_bonus(query_vec, k, v)
                 score += semantic
+                score += self._anchor_bonus(
+                    self._embed_text(f"{k}\n{v}", task="document"))
 
             # Keep lexical evidence as a tiebreaker to stabilize ranking.
             scored.append((score, semantic, lexical_hits, -idx, k, v))
@@ -2612,6 +2904,7 @@ class BubbleDaemon:
         if not selected:
             # If all scores are zero, default to recency ordering.
             selected = [(k, v) for _s, _sem, _h, _i, k, v in scored[:limit]]
+        self._note_memory_selected(selected)
         return selected, max(0, len(items) - len(selected))
 
     def _semantic_memory_bonus(self, query_vec: list[float], key: str, value: str) -> int:
@@ -2631,8 +2924,21 @@ class BubbleDaemon:
         return int(round(sim * 6))
 
     def _embeddings_enabled(self) -> bool:
+        """Semantic recall is not optional: some embedder always answers.
+
+        The env var is a backend preference, not an on/off switch:
+        "off" means the local hashing embedder only; "on"/"auto" (and
+        anything unrecognised, normalised to "auto" at init) prefer the
+        OFLM neural embedder and fall back to hashing when it cannot be
+        reached. The choice is made once, here at first use, so query
+        and document vectors always come from the same embedder and
+        stay comparable within the daemon's lifetime.
+        """
         if self._embed_mode == "off":
-            return False
+            self._embed_hash_mode = True
+            self._embed_enabled_checked = True
+            self._embed_enabled_runtime = True
+            return True
         if self._embed_enabled_checked:
             return self._embed_enabled_runtime
 
@@ -2645,17 +2951,12 @@ class BubbleDaemon:
 
         if self._embed_enabled_runtime:
             log.info("Embeddings enabled with model %s", self._embed_model)
-        elif self._embed_mode == "auto":
+        else:
             # Arthur's pattern: a local hashing embedder needs no server
-            # and cannot be refused by a busy NPU. Chosen once, here at
-            # load, so query and document vectors always come from the
-            # same embedder and stay comparable.
+            # and cannot be refused by a busy NPU.
             self._embed_hash_mode = True
             self._embed_enabled_runtime = True
             log.info("Embeddings endpoint unavailable; using local hashing embeddings")
-        else:
-            level = logging.WARNING if self._embed_mode == "on" else logging.INFO
-            log.log(level, "Embeddings unavailable; continuing without semantic recall")
 
         return self._embed_enabled_runtime
 
@@ -3015,6 +3316,10 @@ class BubbleDaemon:
             for k, v in selected:
                 lines.append(f"{k}: {v}")
             parts.append("\n".join(lines))
+
+        familiar = self._familiar_impressions_section(context, message)
+        if familiar:
+            parts.append(familiar)
 
         if context or telemetry:
             lines = ["--- Current context ---"]
@@ -4462,6 +4767,10 @@ class BubbleDaemon:
                     # Re-emit so an extension that (re)connects mid-birth
                     # learns the state without polling.
                     self._set_status("birthing", self._birth_status_detail())
+                if getattr(self, "_birth_anchor_pending", False) and \
+                        time.monotonic() - getattr(self, "_birth_anchor_last_try", 0.0) > 60:
+                    self._maybe_compute_birth_anchor()
+                self._prune_impressions()
                 self._consider_nudge()
                 self._consider_slow_wave()
             except Exception as exc:
@@ -5077,8 +5386,11 @@ class BubbleDaemon:
                     self._pending_witness_dropped = dropped
                 self._last_memory_change_time = time.monotonic()
 
-            # 5. Embed the compacted context into the embedding space.
+            # 5. Embed the compacted context into the embedding space, and
+            #    promote the dream's kept gist to a deterministic impression
+            #    (vector + attached words; the tapestry itself stays dropped).
             self._embed_text(compacted, task="document")
+            self._promote_impression(dream_key, f"{dream_key}\n{compacted}", "dream")
 
             # 6. Record the dream in the timestamped log.
             image_path = self._save_image_data_uri(image_data_uri, prefix="dream") if image_data_uri else None
