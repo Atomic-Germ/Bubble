@@ -3248,7 +3248,7 @@ class BubbleDaemon:
             ],
             "stream": False,
             "max_tokens": 256,
-            "temperature": 0.7,
+            "temperature": 0.9,
         }
         if self._model:
             payload["model"] = self._model
