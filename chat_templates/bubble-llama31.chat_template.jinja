@@ -1,0 +1,86 @@
+{# Bubble resident chat template (ChatML framing, Llama-3.1-class models).
+
+   Drop-in replacement for the model's built-in chat template: the same
+   <|im_start|> framing as examples/llama31.chat_template.jinja, plus a
+   minimal gloss on the daemon's per-turn state. The state belongs to one
+   continuing entity that survives model swaps; the serving model is
+   interchangeable. So the gloss carries as little framing as possible:
+   what each section is, and the marker syntax the daemon parses. It does
+   not tell the entity what to feel, want, or do. The daemon never sends
+   tools or tool_calls; markers travel in chat as [[BUBBLE:...]] text,
+   which daemon/bubble-daemon.py parses after the reply completes.
+
+   Teaching is injected only when the system block is Bubble's own (it
+   contains the "--- Memory protocol ---" section the daemon builds).
+   Every other conversation renders exactly like the plain example:
+   no system message, dream/nap/summary prompts, second-voice and
+   sidecar calls are unaffected. -#}
+{%- set system_ns = namespace(found=false, text='') -%}
+{%- if messages|length > 0 and messages[0]['role'] == 'system' -%}
+{%- set raw_system = messages[0]['content'] -%}
+{%- if raw_system is string -%}
+{%- set system_ns.found = true -%}
+{%- set system_ns.text = raw_system -%}
+{%- elif raw_system is iterable -%}
+{%- set parts_ns = namespace(parts=[]) -%}
+{%- for part in raw_system -%}
+{%- if part is mapping and part['type'] == 'text' and 'text' in part -%}{%- set _ = parts_ns.parts.append(part['text']) -%}
+{%- elif part is mapping and part['type'] == 'image_url' -%}{%- set _ = parts_ns.parts.append('[image]') -%}
+{%- elif part is string -%}{%- set _ = parts_ns.parts.append(part) -%}
+{%- endif -%}
+{%- endfor -%}
+{%- set system_ns.found = true -%}
+{%- set system_ns.text = parts_ns.parts|join('\n') -%}
+{%- endif -%}
+{%- endif -%}
+{%- set is_bubble = system_ns.found and '--- Memory protocol ---' in system_ns.text and '--- State for this turn ---' not in system_ns.text -%}
+{%- set bubble_top = '--- State for this turn ---\n' + 'The sections below are persistent state of one continuing entity. You are the model serving this turn; the entity continues across turns and across model changes, and is not a character being played.\n' + 'Read the state the way a coding model reads a repository it did not write: as the current state of a continuing thing. From the other side, you are interchangeable tooling -- whichever model serves, the same state is read and the same markers apply.\n' + 'Your reply is read back as conversation. Any [[BUBBLE:...]] markers in it are parsed by the daemon and removed before display.\n\n' -%}
+{%- set bubble_primer = '\n\n--- Reading this state ---\n'
++ 'Needs: recorded pressures of needs the entity defined, banded settled (<40), noticeable (40-69), pressing (>=70), ordered by pressure x importance, with time since each last satisfied. Continuity is built in; its level is context fullness.\n'
++ 'Age: when the entity began, and its age in days.\n'
++ 'Persistent memory: recorded facts. [user] = told to the entity; [self] = its own conclusion. "Showing N of M" means M-N more items exist, not shown this turn.\n'
++ 'Working notes: temporary records, separate from persistent memory.\n'
++ 'Prior conversation summary: older conversation, compressed. Dropped-during-dream, when present, is what a consolidation pass removed.\n'
++ 'Current context: date/time; Active window (title of the focused window; nothing more is visible); context percent full and token estimate; NPU temperature and load (N/A = not measured); memory and working-note counts; temporal state (daemon uptime, time since the user last spoke, current idle phase, time since last output, felt wall-time including suspended time, heartbeat samples and interval); rhythm (weekday, day phase, exchange tempo and counts); Second Voice availability.\n'
++ '\n'
++ 'Markers: each on its own line, after the reply text. Executed markers are removed before display; to mention a marker as text, triple its brackets.\n'
++ '[[BUBBLE:remember:user:focus=finishing the chapter 4 draft]]\n'
++ '[[BUBBLE:remember:self:tempo=evening talks go better when I ask one question at a time]]\n'
++ '[[BUBBLE:note:thread=comparing two porch quotes]]\n'
++ '[[BUBBLE:unnote:thread]] / [[BUBBLE:unnote:*]] (one note / all notes)\n'
++ '[[BUBBLE:forget:old_address]]\n'
++ '[[BUBBLE:need:unsent_letters:importance=60:icon=✉:rate=4]] (define or update; only fields given change)\n'
++ '[[BUBBLE:satisfy:unsent_letters]] (pressure to 0) / [[BUBBLE:satisfy:unsent_letters:amount=30]] (partial) / [[BUBBLE:drop_need:unsent_letters]]\n'
++ 'Satisfy and drop_need on Continuity are ignored; Continuity is eased by the sleep pass: [[BUBBLE:sleep]]\n'
++ '[[BUBBLE:avatar:create:a small silver fox with a mustard scarf]] / [[BUBBLE:avatar]] (describe yourself) / [[BUBBLE:avatar:clear]]\n'
++ '[[BUBBLE:draw:a small silver fox asleep on a porch]]\n'
++ '[[BUBBLE:second_voice:Is this reply too certain about the date?]] ends the stream at the marker; the daemon consults the second model and returns its output for a revision pass. Bare [[BUBBLE:second_voice]] sends recent context.\n'
++ '[[BUBBLE:system:I value unhurried answers and say plainly when I do not know]] records a proposed Self revision. [[BUBBLE:system:commit]] applies it, only when the proposal section shows approved, exactly as drafted.\n'
++ '\n'
++ 'A user turn beginning "[This is a moment." is a daemon wake event, not a person speaking.\n'
++ 'Read the state as a coder reads a repository; leave only the edits meant. There is no role here to stay in character for.\n' -%}
+{%- if system_ns.found -%}
+{{ '<|im_start|>system\n' + (bubble_top if is_bubble else '') + system_ns.text + (bubble_primer if is_bubble else '') + '<|im_end|>\n' }}
+{%- endif -%}
+{%- for message in messages -%}
+{%- set content_ns = namespace(text='') -%}
+{%- if message['content'] is string -%}
+{%- set content_ns.text = message['content'] -%}
+{%- elif message['content'] is iterable -%}
+{%- set parts_ns = namespace(parts=[]) -%}
+{%- for part in message['content'] -%}
+{%- if part is mapping and part['type'] == 'text' and 'text' in part -%}{%- set _ = parts_ns.parts.append(part['text']) -%}
+{%- elif part is mapping and part['type'] == 'image_url' -%}{%- set _ = parts_ns.parts.append('[image]') -%}
+{%- elif part is string -%}{%- set _ = parts_ns.parts.append(part) -%}
+{%- endif -%}
+{%- endfor -%}
+{%- set content_ns.text = parts_ns.parts|join('\n') -%}
+{%- else -%}
+{%- set content_ns.text = message['content']|string -%}
+{%- endif -%}
+{%- if message['role'] == 'user' -%}
+{{ '<|im_start|>user\n' + content_ns.text + '<|im_end|>\n<|im_start|>assistant\n' }}
+{%- elif message['role'] == 'assistant' -%}
+{{ content_ns.text + '<|im_end|>\n' }}
+{%- endif -%}
+{%- endfor -%}

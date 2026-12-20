@@ -39,6 +39,35 @@
       </description>
     </key>
 
+    <key name="share-window-title" type="b">
+      <default>true</default>
+      <summary>Share Active Window Title</summary>
+      <description>
+        Include the focused window's title in Bubble's context on every
+        wake. Window titles are environment text — documents, tabs and
+        filenames can put arbitrary words there. Turn off if that text
+        should not reach her.
+      </description>
+    </key>
+
+    <key name="share-datetime" type="b">
+      <default>true</default>
+      <summary>Share Date and Time</summary>
+      <description>
+        Include the current date and time in Bubble's context on every wake.
+      </description>
+    </key>
+
+    <key name="context-detail" type="s">
+      <default>'full'</default>
+      <summary>Context Detail</summary>
+      <description>
+        How much telemetry Bubble's context carries: "full" (everything),
+        "reduced" (context fullness and NPU body only), or "minimal"
+        (no telemetry lines). Pushed to the daemon on change.
+      </description>
+    </key>
+
     <key name="user-avatar-path" type="s">
       <default>''</default>
       <summary>User Avatar Path</summary>

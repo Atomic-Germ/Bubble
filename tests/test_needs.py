@@ -220,7 +220,7 @@ class TestNeedsInSleep:
     def _wire_sleep(self, daemon, monkeypatch, tmp_path, raw, captured):
         monkeypatch.setattr(bd, "HISTORY_FILE", tmp_path / "history.json")
 
-        def fake_post(url, payload, timeout=None):
+        def fake_post(url, payload, timeout=None, **kwargs):
             captured.append(payload)
             return _FakeResp(raw)
 

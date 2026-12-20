@@ -79,6 +79,11 @@ const DBUS_IFACE = `<node>
       <arg type='b' name='enabled'      direction='in'/>
       <arg type='i' name='idle_minutes' direction='in'/>
     </method>
+    <method name='SetContextConfig'>
+      <arg type='s' name='detail'  direction='in'/>
+      <arg type='b' name='window'  direction='in'/>
+      <arg type='b' name='datetime' direction='in'/>
+    </method>
     <method name='TriggerNudge'/>
     <method name='Ping'>
       <arg type='s' name='pong' direction='out'/>
@@ -319,6 +324,7 @@ export default class BubbleExtension extends Extension {
                 // Avoid clobbering daemon-side prompt with empty settings on startup.
                 this._pushSystemPrompt(false);
                 this._pushNudgeConfig();
+                this._pushContextConfig();
                 this._refreshProposalState();
                 this._refreshAvatars();
                 this._refreshNeeds();
@@ -332,6 +338,9 @@ export default class BubbleExtension extends Extension {
                         if (key === 'system-prompt')    this._pushSystemPrompt(true);
                         if (key === 'nudge-enabled' || key === 'nudge-idle-minutes')
                             this._pushNudgeConfig();
+                        if (key === 'share-window-title' || key === 'share-datetime' ||
+                            key === 'context-detail')
+                            this._pushContextConfig();
                     },
                 );
             },
@@ -346,6 +355,23 @@ export default class BubbleExtension extends Extension {
         this._proxy.call(
             'SetNudgeConfig',
             new GLib.Variant('(bi)', [enabled, idleMinutes]),
+            Gio.DBusCallFlags.NONE,
+            2000,
+            null,
+            null,
+        );
+    }
+
+    _pushContextConfig() {
+        if (!this._proxy) return;
+        const settings = this.getSettings();
+        this._proxy.call(
+            'SetContextConfig',
+            new GLib.Variant('(sbb)', [
+                settings.get_string('context-detail'),
+                settings.get_boolean('share-window-title'),
+                settings.get_boolean('share-datetime'),
+            ]),
             Gio.DBusCallFlags.NONE,
             2000,
             null,
@@ -1004,18 +1030,23 @@ export default class BubbleExtension extends Extension {
         // returns the last Meta.Window with focus (a real app window), even
         // while the bubble's Clutter widget holds keyboard focus.
         const ctx = {};
+        const settings = this.getSettings();
 
-        const now = GLib.DateTime.new_now_local();
-        if (now)
-            ctx.datetime = now.format('%A, %B %-d %Y %H:%M');
+        if (settings.get_boolean('share-datetime')) {
+            const now = GLib.DateTime.new_now_local();
+            if (now)
+                ctx.datetime = now.format('%A, %B %-d %Y %H:%M');
+        }
 
-        try {
-            const win = global.display.focus_window;
-            if (win) {
-                const title = win.get_title();
-                if (title) ctx.window = title;
-            }
-        } catch (_e) {}
+        if (settings.get_boolean('share-window-title')) {
+            try {
+                const win = global.display.focus_window;
+                if (win) {
+                    const title = win.get_title();
+                    if (title) ctx.window = title;
+                }
+            } catch (_e) {}
+        }
 
         return JSON.stringify(ctx);
     }

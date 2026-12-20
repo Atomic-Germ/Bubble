@@ -419,6 +419,12 @@ DBUS_XML = """<node>
       <arg type='i' name='idle_minutes' direction='in'/>
     </method>
 
+    <method name='SetContextConfig'>
+      <arg type='s' name='detail'  direction='in'/>
+      <arg type='b' name='window'  direction='in'/>
+      <arg type='b' name='datetime' direction='in'/>
+    </method>
+
     <method name='TriggerNudge'/>
 
     <method name='Ping'>
@@ -670,6 +676,12 @@ class BubbleDaemon:
 
         # Nudge state
         self._nudge_enabled      = True
+        # Environment sharing (human-side knobs, pushed by the extension):
+        # what of the desktop enters her context each wake. Defaults keep
+        # the historical full sharing; the human can narrow it.
+        self._share_window      = True
+        self._share_datetime    = True
+        self._context_detail    = "full"  # full | reduced | minimal
         self._nudge_idle_minutes = 30
         self._nudge_cooldown_min = 60   # minimum gap between any two nudges
         self._last_user_time     = time.monotonic()
@@ -1044,6 +1056,38 @@ class BubbleDaemon:
             "Nudge config updated: enabled=%s  idle=%d min",
             enabled, self._nudge_idle_minutes,
         )
+
+    def SetContextConfig(self, detail: str, window: bool, datetime: bool) -> None:
+        """Called by the extension to push environment-sharing settings.
+
+        The active window's title is written into the occupant's system
+        context every wake; so is telemetry. These knobs let the human
+        narrow what of the desktop she senses -- the defence against
+        environmental poisoning, where untrusted text in a window title
+        quietly steers her. Defaults preserve the historical sharing.
+        """
+        detail = (detail or "full").strip().lower()
+        if detail not in {"full", "reduced", "minimal"}:
+            detail = "full"
+        with self._lock:
+            self._context_detail = detail
+            self._share_window = bool(window)
+            self._share_datetime = bool(datetime)
+        log.info(
+            "Context config updated: detail=%s window=%s datetime=%s",
+            detail, bool(window), bool(datetime),
+        )
+
+    @staticmethod
+    def _clean_window_title(raw) -> str:
+        """One line, bounded: a window title is environment, not a prompt
+        channel to be trusted with newlines or unlimited length."""
+        return " ".join(str(raw or "").split())[:120]
+
+    def _shared_window(self, context: dict | None) -> str:
+        if not getattr(self, "_share_window", True):
+            return ""
+        return self._clean_window_title((context or {}).get("window", ""))
 
     def TriggerNudge(self) -> None:
         """Manually fire a nudge immediately (for testing)."""
@@ -1812,7 +1856,7 @@ class BubbleDaemon:
         if not entries or not self._embeddings_enabled():
             return ""
         parts = [p for p in [(message or "").strip(),
-                             str((context or {}).get("window", "")).strip()] if p]
+                             self._shared_window(context)] if p]
         if not parts:
             return ""
         qvec = self._embed_text("\n".join(parts), task="query")
@@ -2820,13 +2864,14 @@ class BubbleDaemon:
             return [], 0
 
         query_terms = self._relevance_terms(message)
-        if context:
-            query_terms |= self._relevance_terms(str(context.get("window", "")))
+        shared_window = self._shared_window(context)
+        if shared_window:
+            query_terms |= self._relevance_terms(shared_window)
 
         semantic_query = "\n".join(
             p for p in [
                 (message or "").strip(),
-                str((context or {}).get("window", "")).strip(),
+                shared_window,
             ] if p
         )
         query_vec = None
@@ -3321,14 +3366,19 @@ class BubbleDaemon:
         if familiar:
             parts.append(familiar)
 
-        if context or telemetry:
+        # Environment sharing, human-controlled: the window title and
+        # date/time only enter if shared, the title only as cleaned one
+        # line, and telemetry detail scales full > reduced > minimal.
+        detail_level = getattr(self, "_context_detail", "full") or "full"
+        if context or (telemetry and detail_level != "minimal"):
             lines = ["--- Current context ---"]
             if context:
-                if "datetime" in context:
+                if getattr(self, "_share_datetime", True) and "datetime" in context:
                     lines.append(f"Date/time: {context['datetime']}")
-                if "window" in context:
-                    lines.append(f"Active window: {context['window']}")
-            if telemetry:
+                shared_window = self._shared_window(context)
+                if shared_window:
+                    lines.append(f"Active window: {shared_window}")
+            if telemetry and detail_level != "minimal":
                 t = telemetry
                 lines.append(
                     f"Context: {t['ctx_pct']}% full (~{t['token_est']:,} / {t['ctx_total']:,} tokens)."
@@ -3337,35 +3387,37 @@ class BubbleDaemon:
                     f"NPU temperature: {t['npu_temp']}. "
                     f"NPU compute load: {t['npu_load']}."
                 )
-                lines.append(
-                    f"Memory nodes: {t['mem_nodes']}. "
-                    f"Working notes: {t['scratch_nodes']}. "
-                    f"Last memory change: {t['last_prune']}."
-                )
-                lines.append(
-                    f"Temporal state: daemon awake {t['uptime']}; "
-                    f"user quiet {t['since_user']}; "
-                    f"current idle phase {t['idle_phase']}; "
-                    f"last assistant output {t['since_assistant']}."
-                )
-                lines.append(
-                    f"Heartbeat sensing: every ~{t['time_poll_seconds']}s; "
-                    f"{t['time_samples']} samples; "
-                    f"last sample {t['last_sample_age']} ago; "
-                    f"felt wall-time {t['felt_elapsed_wall']}."
-                )
-                lines.append(
-                    f"Rhythm: local {t['weekday']} {t['day_phase']}; "
-                    f"exchange tempo {t['exchange_tempo']}; "
-                    f"density {t['events_10m']} in 10m, {t['events_60m']} in 1h."
-                )
-                lines.append(
-                    f"Continuity: quiet-heartbeats ~{t['quiet_heartbeats']}; "
-                    f"suspend gaps observed {t['suspend_events']}"
-                    + (f" (last {t['last_suspend_gap']})" if t['suspend_events'] > 0 else "")
-                    + "."
-                )
-            parts.append("\n".join(lines))
+                if detail_level == "full":
+                    lines.append(
+                        f"Memory nodes: {t['mem_nodes']}. "
+                        f"Working notes: {t['scratch_nodes']}. "
+                        f"Last memory change: {t['last_prune']}."
+                    )
+                    lines.append(
+                        f"Temporal state: daemon awake {t['uptime']}; "
+                        f"user quiet {t['since_user']}; "
+                        f"current idle phase {t['idle_phase']}; "
+                        f"last assistant output {t['since_assistant']}."
+                    )
+                    lines.append(
+                        f"Heartbeat sensing: every ~{t['time_poll_seconds']}s; "
+                        f"{t['time_samples']} samples; "
+                        f"last sample {t['last_sample_age']} ago; "
+                        f"felt wall-time {t['felt_elapsed_wall']}."
+                    )
+                    lines.append(
+                        f"Rhythm: local {t['weekday']} {t['day_phase']}; "
+                        f"exchange tempo {t['exchange_tempo']}; "
+                        f"density {t['events_10m']} in 10m, {t['events_60m']} in 1h."
+                    )
+                    lines.append(
+                        f"Continuity: quiet-heartbeats ~{t['quiet_heartbeats']}; "
+                        f"suspend gaps observed {t['suspend_events']}"
+                        + (f" (last {t['last_suspend_gap']})" if t['suspend_events'] > 0 else "")
+                        + "."
+                    )
+            if len(lines) > 1:
+                parts.append("\n".join(lines))
 
         second_voice_active = self._second_voice_available()
         second_voice_state = "available" if second_voice_active else "unavailable"
@@ -4011,18 +4063,12 @@ class BubbleDaemon:
 
         @contextmanager
         def _section():
-            # Bounded acquire: some callers reach device work while holding
-            # the daemon lock (memory-selection embeddings inside a system
-            # build), and a thread finishing a stream holds the device
-            # while needing that same lock to commit. An unbounded wait
-            # could deadlock the pair; on timeout, proceed unlocked (the
-            # server queues or refuses, as it did before serialization)
-            # rather than stall forever.
-            acquired = self._device_lock.acquire(timeout=120.0)
-            if not acquired:
-                log.warning("Device busy after 60s; proceeding without serialization")
-                yield
-                return
+            # Unbounded acquire, deliberately: sleep takes as long as it
+            # takes (the human sleeps eight hours and does not care how
+            # long the dream runs). A bounded wait that expires into an
+            # overlapping device call is how a dream gets killed
+            # mid-pass -- the device layer refuses the collision.
+            self._device_lock.acquire()
             try:
                 if settle_first:
                     if self._device_settle > 0:
@@ -4052,8 +4098,15 @@ class BubbleDaemon:
     def _post_with_retry_locked(self, url, payload, timeout,
                                 attempts: int = RETRY_ATTEMPTS,
                                 base_delay: float = RETRY_BASE_DELAY):
-        """POST JSON with bounded exponential-backoff retry on transient failures."""
-        for attempt in range(attempts):
+        """POST JSON with exponential-backoff retry on transient failures.
+
+        attempts <= 0 waits out transient failures (connection errors,
+        503 queue-full) indefinitely with capped backoff -- the sleep
+        passes use this: trust the process, however long it takes.
+        Non-transient errors always raise immediately.
+        """
+        attempt = 0
+        while True:
             try:
                 resp = requests.post(url, json=payload, timeout=timeout)
                 if resp.status_code >= 500:
@@ -4065,14 +4118,22 @@ class BubbleDaemon:
                     raise err
                 return resp
             except Exception as exc:
-                if attempt + 1 >= attempts:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                transient = isinstance(
+                    exc, requests.exceptions.ConnectionError) or status == 503
+                if attempts <= 0:
+                    if not transient:
+                        raise
+                elif attempt + 1 >= attempts:
                     raise
                 delay = self._retry_delay(attempt, base_delay)
                 log.warning(
-                    "Model request to %s failed (%s); retrying in %.1fs (attempt %d/%d)",
-                    url, exc, delay, attempt + 1, attempts,
+                    "Model request to %s failed (%s); retrying in %.1fs (attempt %s)",
+                    url, exc, delay,
+                    attempt + 1 if attempts > 0 else f"{attempt + 1}/inf",
                 )
                 time.sleep(delay)
+                attempt += 1
 
     def _stream_post_with_retry(self, url, payload,
                                 attempts: int = RETRY_ATTEMPTS,
@@ -5093,7 +5154,9 @@ class BubbleDaemon:
             "stream":   False,
         }
         try:
-            resp = self._post_with_retry(url, payload, timeout=120)
+            # Curation generation, like sleep: no read timeout. A finite
+            # one abandons a still-running summary and retries it whole.
+            resp = self._post_with_retry(url, payload, timeout=(10, None), attempts=0)
             resp.raise_for_status()
             summary = (
                 resp.json()
@@ -5316,7 +5379,12 @@ class BubbleDaemon:
                 "max_tokens": DREAM_SUMMARY_TARGET_TOKENS + 2048,
             }
 
-            resp = self._post_with_retry(url, payload, timeout=(10, 300))
+            # No read timeout on sleep: a dream takes as long as it takes.
+            # A finite timeout trips while the server is legitimately still
+            # prefilling/generating, abandons the pass, and the retry loop
+            # fires the whole dream again -- sleep never completes. If the
+            # process ever truly freezes, the occupant survives a restart.
+            resp = self._post_with_retry(url, payload, timeout=(30, None), attempts=0)
             resp.raise_for_status()
             raw = (
                 resp.json()
@@ -5356,7 +5424,8 @@ class BubbleDaemon:
                         }
                         vp_resp = self._post_with_retry(
                             f"http://127.0.0.1:{self._port}/v1/chat/completions",
-                            vp_payload, timeout=(10, 60),
+                            # Inside sleep: no read timeout, wait it out.
+                            vp_payload, timeout=(10, None), attempts=0,
                         )
                         vp_resp.raise_for_status()
                         vp_raw = vp_resp.json().get("choices", [{}])[0].get("message", {}).get("content", "").strip()
@@ -5443,7 +5512,8 @@ class BubbleDaemon:
         }
         try:
             resp = self._post_with_retry(
-                url, payload, timeout=(10, 30), attempts=2, base_delay=1.0,
+                # Part of sleep onset: no read timeout, wait it out.
+                url, payload, timeout=(10, None), attempts=0, base_delay=1.0,
             )
             resp.raise_for_status()
             raw = (
@@ -5560,7 +5630,8 @@ class BubbleDaemon:
         log.info("Nap pass starting  reason=%s  ctx_pct=%d", reason, ctx_pct)
         self._set_status("napping", "context review")
         try:
-            resp = self._post_with_retry(url, payload, timeout=(10, 120))
+            # No read timeout on sleep (see _dream_thread): wait it out.
+            resp = self._post_with_retry(url, payload, timeout=(10, None), attempts=0)
             resp.raise_for_status()
             raw = (
                 resp.json()

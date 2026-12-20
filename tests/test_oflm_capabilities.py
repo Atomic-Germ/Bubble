@@ -82,6 +82,7 @@ class TestEmbedTask:
         assert len(calls) == 1
 
     def test_embed_busy_503_aborts_without_halving(self, daemon):
+        daemon._embed_max_text_chars = 1600  # hermetic vs live env clamps
         # OFLM queue-full 503 was misread as a length refusal: the text
         # got halved and every candidate shape re-hammered the busy
         # server. Busy must stop everything after one attempt.
@@ -100,6 +101,7 @@ class TestEmbedTask:
         assert calls[0]["input"] == "x" * 800  # never halved
 
     def test_embed_refused_halves_and_retries(self, daemon):
+        daemon._embed_max_text_chars = 1600  # hermetic vs live env clamps
         calls = []
 
         def fake_post(url, payload, timeout, attempts, base_delay):

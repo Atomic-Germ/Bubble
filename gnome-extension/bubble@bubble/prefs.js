@@ -198,7 +198,70 @@ export default class BubblePreferences extends ExtensionPreferences {
         modelAvatarRow.add_suffix(clearModelBtn);
         avatarGroup.add(modelAvatarRow);
 
+        // ── Environment sharing ──────────────────────────────────────────
+        // What of this desktop reaches Bubble's context on every wake.
+        // Window titles are environment text: whatever can put words in a
+        // title (a document, a tab, a filename) can write into her senses.
+        const envGroup = new Adw.PreferencesGroup({
+            title:       _('What Bubble Senses'),
+            description: _('Environment written into her context each wake. Narrow it if any of it should not reach her.'),
+        });
+
+        const windowRow = new Adw.SwitchRow({
+            title:    _('Active window title'),
+            subtitle: _('The focused window’s title — documents, tabs and filenames all land here'),
+            active:   settings.get_boolean('share-window-title'),
+        });
+        settings.bind('share-window-title', windowRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        envGroup.add(windowRow);
+
+        const datetimeRow = new Adw.SwitchRow({
+            title:    _('Date and time'),
+            subtitle: _('Her sense of when it is'),
+            active:   settings.get_boolean('share-datetime'),
+        });
+        settings.bind('share-datetime', datetimeRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        envGroup.add(datetimeRow);
+
+        const detailValues = ['full', 'reduced', 'minimal'];
+        const detailRow = new Adw.ComboRow({
+            title:    _('Context detail'),
+            subtitle: _('Full: everything she can sense. Reduced: fullness and body only. Minimal: none of it'),
+            model:    Gtk.StringList.new(['Full', 'Reduced', 'Minimal']),
+            selected: Math.max(0, detailValues.indexOf(settings.get_string('context-detail'))),
+        });
+        detailRow.connect('notify::selected', () => {
+            settings.set_string('context-detail', detailValues[detailRow.selected] ?? 'full');
+        });
+        envGroup.add(detailRow);
+
+        // ── Proactive nudges ─────────────────────────────────────────────
+        const nudgeGroup = new Adw.PreferencesGroup({
+            title:       _('Proactive Nudges'),
+            description: _('Bubble may reach out on her own after quiet stretches.'),
+        });
+
+        const nudgeRow = new Adw.SwitchRow({
+            title:    _('Allow nudges'),
+            subtitle: _('She may open a moment on her own after silence'),
+            active:   settings.get_boolean('nudge-enabled'),
+        });
+        settings.bind('nudge-enabled', nudgeRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        nudgeGroup.add(nudgeRow);
+
+        const idleRow = new Adw.SpinRow({
+            title:      _('Idle minutes before a nudge'),
+            adjustment: new Gtk.Adjustment({
+                lower: 1, upper: 480, step_increment: 1, page_increment: 10,
+                value: settings.get_int('nudge-idle-minutes'),
+            }),
+        });
+        settings.bind('nudge-idle-minutes', idleRow, 'value', Gio.SettingsBindFlags.DEFAULT);
+        nudgeGroup.add(idleRow);
+
         page.add(kbGroup);
+        page.add(envGroup);
+        page.add(nudgeGroup);
         page.add(avatarGroup);
         page.add(daemonGroup);
         window.add(page);

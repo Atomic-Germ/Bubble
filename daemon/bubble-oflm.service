@@ -2,11 +2,10 @@
 Description=OFLM Service for Bubble
 Documentation=file://%h/.local/lib/bubble/README.md
 After=graphical-session.target
-Wants=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/opt/openflowlm/bin/oflm serve $BUBBLE_MODEL --pmode turbo --preemption 0 --prefill-chunk-len 1024 --q-len 1
+ExecStart=/opt/openflowlm/bin/oflm serve --pmode turbo --preemption 0 --prefill-chunk-len 2048 --q-len 1 
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

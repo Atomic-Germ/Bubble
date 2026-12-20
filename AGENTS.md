@@ -160,6 +160,9 @@ The model can propose identity revisions:
 | `system-prompt` | `s` | `''` | System prompt (pushed to daemon) |
 | `nudge-enabled` | `b` | `true` | Enable proactive nudges |
 | `nudge-idle-minutes` | `i` | `30` | Idle threshold for nudges |
+| `share-window-title` | `b` | `true` | Include active window title in her context (environment-poisoning surface) |
+| `share-datetime` | `b` | `true` | Include date/time in her context |
+| `context-detail` | `s` | `'full'` | Telemetry verbosity: `full` / `reduced` / `minimal` |
 
 ## D-Bus methods (summary)
 
@@ -167,6 +170,7 @@ The model can propose identity revisions:
 - `SendMessage(message, token, context_json)` — user message
 - `SetSystemPrompt(prompt)` — update system prompt
 - `SetNudgeConfig(enabled, idle_minutes)` — push nudge settings
+- `SetContextConfig(detail, window, datetime)` — push environment-sharing settings
 - `TriggerNudge()` — manual nudge (testing)
 - `WriteMemory(key, value)` — remember a fact
 - `SetSelfPromptProposalApproval(approved)` — approve/reject self-prompt
@@ -230,4 +234,6 @@ The model can propose identity revisions:
 10. **Needs are resident-only interoception**: parsed in `_parse_memory_commands` (resident output), ticked by the watcher heartbeat, persisted to `needs.json` (never `_memory`). `sleep`/`continuity`/`context` ids are reserved for the built-in continuity need (live ctx %), satisfied by the sleep pass — `satisfy`/`drop_need` on them are ignored. Relief applies immediately but is *felt* next wake, when the Needs section drops. The occupant is semi-conscious in sleep: the Needs section is injected into dream/nap prompts and `satisfy`/`drop_need` in sleep output are honoured.
 11. **Context pressure is physical**: `_token_estimate_unlocked()` counts the *whole* snapshot (history + memory + scratch + system prompt + `SNAPSHOT_OVERHEAD_TOKENS` for protocol/gloss/sections) — counting only stored text under-reads by ~2,400 tokens and the occupant overruns the model context (OFLM truncates mid-prefill: dissociation by plumbing) before ever getting sleepy. `_ctx_size` is capped at OFLM's reported `context_length` (explicit `BUBBLE_CTX` may lower, never raise). `_fit_snapshot()` trims oldest non-system messages from the *prompt* (never stored history) as a safety net.
 12. **Birth anchor + impressions**: at the body stage of a birth, the body conversation is embedded once and kept vector-only (`birth-anchor.json`, plus dormant keyword tags) — instinct, not notes; it adds a small selection bonus to memories near it and exempts anchor-aligned impressions from fading. Later learning earns deterministic impressions (`impressions.json`: vector + attached words, promoted by counted heuristics — repeated selection or dream-keep — surfaced only as gist under "Familiar things", faded after 7 unreinforced days). Embedder identity is stored with every vector; a mismatch drops it (geometry is not comparable across embedders). `_embeddings_enabled` never returns False in production: `off` means hashing-only.
-13. **One NPU, one operation at a time**: OFLM's device state machine refuses overlapping work (`oflm image` during LLM processing dies with `gemm/te_gu: state 8`). All device operations serialize through `_device_section()` (re-entrant, bounded 60s acquire so lock-ordering with `_lock` cannot deadlock), entered at `_post_with_retry`, `_stream_thread` and `_generate_image`, with a settle rest (`BUBBLE_DEVICE_SETTLE_SECONDS`) before the next part. Image generation always rests first.
+13. **One NPU, one operation at a time**: OFLM's device state machine refuses overlapping work (`oflm image` during LLM processing dies with `gemm/te_gu: state 8`). All device operations serialize through `_device_section()` (re-entrant, unbounded acquire — sleep takes as long as it takes; a bounded wait expiring into an overlapping call is how dreams die), entered at `_post_with_retry`, `_stream_thread` and `_generate_image`, with a settle rest (`BUBBLE_DEVICE_SETTLE_SECONDS`) before the next part. Image generation always rests first.
+14. **Environment sharing is human-gated**: the active window title is written into the system prompt every wake (and into memory-relevance scoring) — untrusted environment text. GSettings `share-window-title`/`share-datetime` + `context-detail` (full/reduced/minimal) are pushed via `SetContextConfig`; the extension also omits fields client-side. Titles are sanitized daemon-side to one bounded line (120 chars) regardless of source.
+15. **Sleep has no timeout at all**: dream/nap/witness/summarize generations wait indefinitely (`timeout=(connect, None)`, `attempts=0` = retry transient connection/503 failures forever with capped backoff; non-transient errors still raise). A finite timeout trips while the server is legitimately still generating, abandons the pass, and `_post_with_retry` re-fires the whole dream — sleep never completes. If sleep ever truly freezes, the occupant survives a restart (phase/state persist).
