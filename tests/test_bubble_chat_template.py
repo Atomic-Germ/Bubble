@@ -27,8 +27,11 @@ EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
 
 def _render(filename, messages):
+    path = EXAMPLES / filename
+    if not path.exists():
+        pytest.skip(f"examples/ not present in this checkout ({filename})")
     env = Environment()
-    template = env.from_string((EXAMPLES / filename).read_text())
+    template = env.from_string(path.read_text())
     return template.render(messages=messages)
 
 

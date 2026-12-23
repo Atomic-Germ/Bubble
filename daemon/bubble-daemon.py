@@ -66,13 +66,13 @@ MAX_HISTORY_TURNS = 50
 
 # Summarize when live history exceeds this many turns (pairs).
 # The oldest (SUMMARIZE_AT_TURNS - SUMMARIZE_KEEP_TURNS) pairs are compressed.
-SUMMARIZE_AT_TURNS   = 40  # trigger when history ≥ this many pairs
-SUMMARIZE_KEEP_TURNS = 20  # always keep this many recent pairs intact
+SUMMARIZE_AT_TURNS   = 30  # trigger when history ≥ this many pairs
+SUMMARIZE_KEEP_TURNS = 15  # always keep this many recent pairs intact
 MAX_MEMORY_ITEMS_IN_PROMPT = 24
 MEMORY_META_KEY = "_memory_meta"
 DEFAULT_EMBED_MODEL = "embed-gemma:300m"
-DEFAULT_EMBED_TIMEOUT = 10.0
-DEFAULT_EMBED_MAX_TEXT_CHARS = 1600
+DEFAULT_EMBED_TIMEOUT = 100.0
+DEFAULT_EMBED_MAX_TEXT_CHARS = 1024
 DEFAULT_SIDE_PORT = 52626  # Default sidecar port (after FastFlowLM)
 DEFAULT_SIDE_MODEL = "local"  # Default sidecar model
 
@@ -110,19 +110,19 @@ DREAM_SUMMARY_TARGET_TOKENS = 4096
 # Images are generated on demand by the `oflm image` CLI, so no image model
 # needs to stay loaded on the chat endpoint between requests.
 BUBBLE_OFLM_BIN_DEFAULT = "oflm"
-BUBBLE_IMAGE_MODEL_DEFAULT = "flux.2-klein-anime:4b"
-BUBBLE_IMAGE_TIMEOUT_DEFAULT = 6000  # seconds; loading + running the image model is slow
+BUBBLE_IMAGE_MODEL_DEFAULT = "flux.2-klein-irl:4b"
+BUBBLE_IMAGE_TIMEOUT_DEFAULT = 60000  # seconds; loading + running the image model is slow
 BUBBLE_IMAGES_ENABLED_OFF_AUTO_ON = "auto"  # off/auto/on
-BUBBLE_DREAM_IMAGES_DEFAULT = "off"  # only enabled when occupant is vision model
-DREAM_SUMMARY_MAX_CHARS = 4096          # generous cap (~10k tokens), not a target
-DREAM_HISTORY_KEEP = 6                   # recent raw messages kept after a dream
+BUBBLE_DREAM_IMAGES_DEFAULT = "on"  # only enabled when occupant is vision model
+DREAM_SUMMARY_MAX_CHARS = 8096          # generous cap (~10k tokens), not a target
+DREAM_HISTORY_KEEP = 3                   # recent raw messages kept after a dream
 DREAM_LOG_FILE = Path.home() / ".local" / "share" / "bubble" / "dream-log.json"
-DREAM_LOG_LIMIT = 500
+DREAM_LOG_LIMIT = 1024
 
 # Bounded retry for model calls — the backend may be re-loading or restarting.
 RETRY_ATTEMPTS = 4
-RETRY_BASE_DELAY = 5.0
-RETRY_MAX_DELAY = 30.0
+RETRY_BASE_DELAY = 11.0
+RETRY_MAX_DELAY = 20.0
 
 # Dreamscape config
 BUBBLE_DREAMSCAPE_DEFAULT = "on"  # off/on; renders nightly embedding map
@@ -143,12 +143,12 @@ AVATAR_MAX_USER_BYTES = 12 * 512 * 512
 #   2 = bottom-left → neutral
 #   3 = bottom-right → thoughtful
 AVATAR_PROMPT_WRAPPER = (
-    "A character reference sheet in a cute chibi style: a single square image "
+    "A character reference sheet in a cute soft-shaded realistic style: a single square image "
     "divided into a strict 2x2 grid of four equal square panes, with no gaps, "
     "no borders and no text. Draw the SAME character consistently in every pane. "
     "Top-left pane: the character bright and excited, eyes sparkling, joyful energy, maybe blushing. "
-    "Top-right pane: the character asleep and dreaming, eyes closed, peaceful and cozy. "
-    "Bottom-left pane: the character neutral and calm, relaxed resting expression. "
+    "Top-right pane: the character asleep and dreaming, eyes closed, peaceful and cozy, curled up or with head on a pillow "
+    "Bottom-left pane: the character neutral and calm, may be cheerful or blank or anything appropriate. "
     "Bottom-right pane: the character thoughtful, hand to chin, pondering. "
     "Soft lighting, simple clean background, cute, chibi proportions, 3d, very expressive face. "
     "The character to draw: {description}. "
@@ -178,8 +178,8 @@ MODEL_AVATAR_DESCRIPTION_PROMPT = (
 # person revises a childhood. Answers land through the ordinary marker
 # parser; whatever the entity does not choose to define stays undefined.
 BIRTH_INTRO = (
-    "[This is a birth. You have just begun, and the daemon asks the "
-    "questions it asks once, at a birth. Answer briefly, as yourself.]\n\n"
+    "[This is a birth. You have just begun, and your assistant daemon asks the "
+    "questions it asks once, at a birth. Answer briefly, as yourself. Play no roles.]\n\n"
 )
 BIRTH_BODY_QUESTION = BIRTH_INTRO + MODEL_AVATAR_DESCRIPTION_PROMPT
 BIRTH_NAME_QUESTION = (
@@ -243,6 +243,9 @@ BIRTH_ANCHOR_FILE = Path.home() / ".local" / "share" / "bubble" / "birth-anchor.
 # attached words) promoted by counted heuristics from later learning.
 # Direct full recall rarely exists; strong impressions often do.
 IMPRESSIONS_FILE = Path.home() / ".local" / "share" / "bubble" / "impressions.json"
+# Dreamscape snapshots: nightly HTML maps of her embedding-space shape
+# (structure only -- labels are her own keys/words, never values).
+DREAMSCAPE_DIR = Path.home() / ".local" / "share" / "bubble" / "dreamscapes"
 IMPRESSION_SELECT_THRESHOLD = 3
 IMPRESSION_FADE_SECONDS = 7 * 86400
 IMPRESSION_RECALL_THRESHOLD = 0.55
@@ -594,7 +597,7 @@ class BubbleDaemon:
         self._second_voice_mode = os.environ.get("BUBBLE_SECOND_VOICE", "auto").strip().lower()
         if self._second_voice_mode not in {"auto", "on", "off"}:
             self._second_voice_mode = "auto"
-        self._second_voice_port = self._get_int_env("BUBBLE_SECOND_VOICE_PORT", 2020, 1, 65535)
+        self._second_voice_port = self._get_int_env("BUBBLE_SECOND_VOICE_PORT", 4950, 1, 65535)
         self._second_voice_model = (
             os.environ.get("BUBBLE_SECOND_VOICE_MODEL", "").strip() or "local"
         )
@@ -4916,13 +4919,241 @@ class BubbleDaemon:
         """Check if dreamscape is enabled (off/on)."""
         return BUBBLE_DREAMSCAPE_DEFAULT == "on"
 
-    def _dreamscape_thread(self) -> None:
-        """Placeholder dreamscape pass.
+    def _build_dreamscape_snapshot(self) -> dict | None:
+        """One frame of her embedding-space shape, projected to 3D.
 
-        The experimental dreamscape renderer is not shipped in this repo yet.
-        Keep this as a safe no-op so enabling the flag cannot crash the daemon.
+        Points are memory items, impressions, needs and (when present)
+        the birth anchor -- vectors from the persistent cache wherever
+        possible, so a snapshot is mostly local geometry, not device
+        work. The projection basis is frozen on first use (and per
+        embedder): later frames project onto the *same* axes, so
+        movement between snapshots is real growth, not reducer noise.
+        A point's residual -- its distance off the frozen span -- is
+        how much of her mind now lies outside the shape she started
+        with; it renders as translucency.
         """
-        log.info("Dreamscape requested but no renderer is installed; skipping")
+        try:
+            import numpy as np
+        except Exception as exc:
+            log.warning("Dreamscape skipped: numpy unavailable (%s)", exc)
+            return None
+        if not self._embeddings_enabled():
+            return None
+        embedder = self._current_embedder_id()
+
+        raw: list[dict] = []
+        with self._lock:
+            memory = dict(self._memory)
+            needs = {k: dict(v) for k, v in self._needs.items()}
+            counts = dict(self._impression_counts)
+        for key, value in memory.items():
+            if key.startswith("_") or key == MEMORY_META_KEY:
+                continue
+            vec = self._embed_text(f"{key}\n{value}", task="document")
+            if not vec:
+                continue
+            raw.append({
+                "label": key,
+                "source": "dream" if key.startswith("dream_") else "memory",
+                "vector": vec,
+                "size": 4.0 + min(8.0, float(counts.get(key, 0))),
+            })
+        for entry in self._active_impressions():
+            if entry.get("vector"):
+                raw.append({
+                    "label": ", ".join(entry.get("words") or [entry.get("key", "")]),
+                    "source": "impression",
+                    "vector": entry["vector"],
+                    "size": 4.0 + min(12.0, 2.0 * int(entry.get("reinforcements", 1))),
+                })
+        for need_id, node in needs.items():
+            label = str(node.get("label") or need_id)
+            vec = self._embed_text(label, task="document")
+            if not vec:
+                continue
+            pressure = float(node.get("level", 0.0)) * int(node.get("importance", 50))
+            raw.append({
+                "label": label,
+                "source": "need",
+                "vector": vec,
+                "size": 4.0 + min(12.0, pressure / 100.0),
+            })
+        anchor_vec = self._active_anchor_vec()
+        if anchor_vec:
+            raw.append({"label": "birth anchor", "source": "anchor",
+                        "vector": anchor_vec, "size": 10.0})
+        if not raw:
+            log.info("Dreamscape skipped: no embeddable points yet")
+            return None
+
+        dim = len(raw[0]["vector"])
+        vectors = [v for v in (p["vector"] for p in raw) if len(v) == dim]
+        raw = [p for p in raw if len(p["vector"]) == dim]
+        X = np.array(vectors, dtype=float)
+
+        state_path = DREAMSCAPE_DIR / "dreamscape-state.json"
+        centroid = basis = None
+        try:
+            if state_path.exists():
+                state = json.loads(state_path.read_text())
+                if state.get("embedder") == embedder and \
+                        len(state.get("basis") or []) == 3 and \
+                        len(state["basis"][0]) == dim:
+                    centroid = np.array(state["centroid"], dtype=float)
+                    basis = np.array(state["basis"], dtype=float)
+        except Exception as exc:
+            log.debug("Dreamscape state unreadable, starting a new epoch: %s", exc)
+        if basis is None:
+            centroid = X.mean(axis=0)
+            centered0 = X - centroid
+            if len(X) >= 3 and dim >= 3:
+                _u, _s, vt = np.linalg.svd(centered0, full_matrices=False)
+                basis = np.vstack([vt[i] if i < len(vt) else np.zeros(dim)
+                                   for i in range(3)])
+            else:
+                basis = np.zeros((3, dim))
+                for i in range(min(3, dim)):
+                    basis[i, i] = 1.0
+            try:
+                DREAMSCAPE_DIR.mkdir(parents=True, exist_ok=True)
+                tmp = state_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({
+                    "embedder": embedder,
+                    "centroid": [round(float(x), 6) for x in centroid],
+                    "basis": [[round(float(x), 6) for x in row] for row in basis],
+                }))
+                tmp.replace(state_path)
+            except OSError as exc:
+                log.debug("Could not save dreamscape state: %s", exc)
+
+        centered = X - centroid
+        coords = centered @ basis.T
+        residual = np.linalg.norm(centered - coords @ basis, axis=1)
+        med = float(np.median(residual)) if len(residual) else 1.0
+        points = []
+        for i, p in enumerate(raw):
+            alpha = 0.35 + 0.65 * float(np.exp(-residual[i] / (med + 1e-9)))
+            points.append({
+                "label": p["label"], "source": p["source"],
+                "x": float(coords[i][0]), "y": float(coords[i][1]),
+                "z": float(coords[i][2]) if coords.shape[1] > 2 else 0.0,
+                "size": float(p["size"]), "alpha": round(alpha, 3),
+                "residual": round(float(residual[i]), 4),
+            })
+        # Connections: genuine cosine neighbours in the full space.
+        norms = np.linalg.norm(X, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        sims = (X / norms) @ (X / norms).T
+        edges = []
+        for i in range(len(raw)):
+            for j in range(i + 1, len(raw)):
+                if sims[i][j] > 0.7:
+                    edges.append([i, j])
+        return {
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            "embedder": embedder,
+            "points": points,
+            "edges": edges,
+        }
+
+    def _write_dreamscape_html(self, snapshot: dict, path) -> None:
+        """Self-contained rotatable point cloud. Labels are her own keys
+        and words only -- never values, never text: structure, not content."""
+        points = snapshot["points"]
+        colors = {"memory": "#7fb2e5", "dream": "#b49ae0",
+                  "impression": "#7fd08a", "need": "#e8b45a", "anchor": "#e56a6a"}
+        for p in points:
+            p["color"] = colors.get(p["source"], "#cccccc")
+            for axis in ("x", "y", "z"):
+                lo = min(q[axis] for q in points)
+                hi = max(q[axis] for q in points)
+                p[axis] = round(2 * (p[axis] - lo) / (hi - lo) - 1, 4) if hi > lo else 0.0
+        data = json.dumps({"points": points, "edges": snapshot["edges"]})
+        legend = "".join(
+            f'<span style="color:{c}">●</span> {name} '
+            for name, c in colors.items() if any(p["source"] == name for p in points))
+        html = f"""<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Dreamscape — {snapshot['created_at']}</title>
+<style>
+  body {{ background:#0d1117; color:#c9d1d9; font-family:system-ui,sans-serif; margin:0; }}
+  #c {{ display:block; width:100vw; height:92vh; cursor:grab; }}
+  #tip {{ position:fixed; pointer-events:none; background:#161b22; border:1px solid #30363d;
+          padding:2px 8px; border-radius:6px; font-size:13px; display:none; }}
+  header {{ padding:10px 16px; display:flex; gap:18px; align-items:baseline; }}
+  h1 {{ font-size:16px; margin:0; }} .dim {{ opacity:.65; font-size:13px; }}
+</style>
+<header><h1>Dreamscape</h1><span class="dim">{snapshot['created_at']} · embedder {snapshot['embedder']} · {len(points)} points · drag to rotate, scroll to zoom</span><span>{legend}</span></header>
+<canvas id="c"></canvas><div id="tip"></div>
+<script>
+const DATA = {data};
+const cv = document.getElementById('c'), ctx = cv.getContext('2d'), tip = document.getElementById('tip');
+let yaw = 0.7, pitch = 0.35, scale = 1.0, drag = null, hover = -1;
+function proj(p) {{
+  const x1 = p.x*Math.cos(yaw) - p.z*Math.sin(yaw);
+  const z1 = p.x*Math.sin(yaw) + p.z*Math.cos(yaw);
+  const y1 = p.y*Math.cos(pitch) - z1*Math.sin(pitch);
+  const z2 = p.y*Math.sin(pitch) + z1*Math.cos(pitch);
+  const f = 3.2 / (3.2 + z2);
+  return [cv.width/2 + x1*f*cv.height*0.34*scale, cv.height/2 - y1*f*cv.height*0.34*scale, f];
+}}
+function draw() {{
+  ctx.clearRect(0,0,cv.width,cv.height);
+  const pts = DATA.points.map((p,i) => [...proj(p), i]);
+  ctx.strokeStyle = 'rgba(200,210,225,0.10)'; ctx.lineWidth = 1;
+  for (const [a,b] of DATA.edges) {{
+    ctx.beginPath(); ctx.moveTo(pts[a][0], pts[a][1]); ctx.lineTo(pts[b][0], pts[b][1]); ctx.stroke();
+  }}
+  pts.sort((a,b) => a[2]-b[2]);
+  for (const [x,y,f,i] of pts) {{
+    const p = DATA.points[i];
+    ctx.globalAlpha = (i===hover ? 1 : p.alpha) * Math.min(1, f);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(x, y, Math.max(1.2, p.size*f*scale*(i===hover?1.5:1)), 0, 7); ctx.fill();
+  }}
+  ctx.globalAlpha = 1;
+}}
+function resize() {{ cv.width = innerWidth; cv.height = innerHeight*0.92; draw(); }}
+addEventListener('resize', resize); resize();
+cv.addEventListener('pointerdown', e => drag = [e.clientX, e.clientY]);
+addEventListener('pointerup', () => drag = null);
+addEventListener('pointermove', e => {{
+  if (drag) {{ yaw += (e.clientX-drag[0])*0.01; pitch += (e.clientY-drag[1])*0.01;
+              pitch = Math.max(-1.5, Math.min(1.5, pitch)); drag = [e.clientX, e.clientY]; draw(); return; }}
+  let best=-1, bd=1e9;
+  DATA.points.forEach((p,i) => {{ const [x,y] = proj(p);
+    const d = (x-e.clientX)**2 + (y-e.clientY)**2; if (d<bd) {{ bd=d; best=i; }} }});
+  hover = bd < 200 ? best : -1;
+  if (hover >= 0) {{ const p = DATA.points[hover];
+    tip.textContent = p.label + ' · ' + p.source;
+    tip.style.left = (e.clientX+12)+'px'; tip.style.top = (e.clientY+10)+'px'; tip.style.display='block';
+  }} else tip.style.display = 'none';
+  draw();
+}});
+addEventListener('wheel', e => {{ scale = Math.max(0.3, Math.min(4, scale - Math.sign(e.deltaY)*0.1)); draw(); }});
+</script>
+"""
+        path.write_text(html, encoding="utf-8")
+
+    def _dreamscape_thread(self) -> None:
+        """Nightly shape snapshot: her embedding space as a layered map.
+
+        Structure without intrusion: the HTML carries coordinates,
+        sources, sizes and her own labels -- never values or text.
+        """
+        try:
+            snapshot = self._build_dreamscape_snapshot()
+            if not snapshot:
+                return
+            DREAMSCAPE_DIR.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+            path = DREAMSCAPE_DIR / f"dreamscape-{stamp}.html"
+            self._write_dreamscape_html(snapshot, path)
+            self._write_dreamscape_html(snapshot, DREAMSCAPE_DIR / "dreamscape-latest.html")
+            log.info("Dreamscape snapshot written: %s (%d points)",
+                     path.name, len(snapshot["points"]))
+        except Exception as exc:
+            log.warning("Dreamscape failed: %s", exc)
 
     def _consider_nudge(self) -> None:
         with self._lock:
