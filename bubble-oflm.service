@@ -1,0 +1,20 @@
+[Unit]
+Description=OFLM Service for Bubble
+Documentation=file://%h/.local/lib/bubble/README.md
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/opt/openflowlm/bin/oflm serve wolfie:8b --prefill-chunk-len 4096 --q-len 1 -c 16000 --pmode turbo --preemption 0
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+PassEnvironment=OFLM_GGUF_POOL_F32
+PassEnvironment=BUBBLE_EMBEDDINGS_ENABLED BUBBLE_EMBED_MODEL BUBBLE_EMBED_MAX_RECALL BUBBLE_EMBED_TIMEOUT
+PassEnvironment=BUBBLE_SECOND_VOICE BUBBLE_DREAMSCAPE BUBBLE_MEMORY_BACKUP_LIMIT BUBBLE_CTX BUBBLE_DREAM_IMAGES
+PassEnvironment=BUBBLE_IMAGE_MODEL BUBBLE_IMAGES_ENABLED BUBBLE_IMAGES_PORT BUBBLE_EMBED_MAX_CHARS
+PassEnvironment=BUBBLE_EMBED_MAX_RECALL BUBBLE_MODEL BUBBLE_SECOND_VOICE_MODEL 
+
+[Install]
+WantedBy=graphical-session.target

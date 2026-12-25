@@ -150,7 +150,7 @@ AVATAR_PROMPT_WRAPPER = (
     "Top-right pane: the character asleep and dreaming, eyes closed, peaceful and cozy, curled up or with head on a pillow "
     "Bottom-left pane: the character neutral and calm, may be cheerful or blank or anything appropriate. "
     "Bottom-right pane: the character thoughtful, hand to chin, pondering. "
-    "Soft lighting, simple clean background, cute, chibi proportions, 3d, very expressive face. "
+    "anime_style, shiny, looking at viewer, Soft lighting, simple clean background, very expressive face. "
     "The character to draw: {description}. "
     "Do not add captions, labels or extra panels."
 )
@@ -162,9 +162,9 @@ MODEL_AVATAR_DESCRIPTION_PROMPT = (
     "Imagine a physical form for yourself — the body and face you would have "
     "if you could step into a room and be seen. Describe it in the first person "
     "in two or three short, concrete sentences: overall silhouette, face and "
-    "eyes, colours, and one distinguishing detail you like. Keep it simple "
-    "enough to draw as a small chibi character. Do not mention being an AI, a "
-    "model, or software. Reply with only the description."
+    "eyes, colours, gender if you want one, and any favorite detail you like. "
+    "You can be anything you want to be; but do not mention being an AI, a "
+    "model, or software, do not minimize your importance. Reply with only the description."
 )
 
 # Birth interview: on a genuinely new entity (no valid birth record), the
@@ -246,6 +246,11 @@ IMPRESSIONS_FILE = Path.home() / ".local" / "share" / "bubble" / "impressions.js
 # Dreamscape snapshots: nightly HTML maps of her embedding-space shape
 # (structure only -- labels are her own keys/words, never values).
 DREAMSCAPE_DIR = Path.home() / ".local" / "share" / "bubble" / "dreamscapes"
+# Her home: places, objects and paths she defines herself, on a grid
+# that grows with her. A world, not a memory -- persisted separately.
+HOME_FILE = Path.home() / ".local" / "share" / "bubble" / "home.json"
+MAX_PLACES = 32
+MAX_OBJECTS_PER_PLACE = 24
 IMPRESSION_SELECT_THRESHOLD = 3
 IMPRESSION_FADE_SECONDS = 7 * 86400
 IMPRESSION_RECALL_THRESHOLD = 0.55
@@ -582,6 +587,7 @@ class BubbleDaemon:
         self._impressions: list[dict] = self._load_impressions()
         self._impressions_validated = False
         self._impression_counts: dict[str, int] = {}
+        self._home: dict = self._load_home()
         # Learned from the server: OFLM refuses task_type for embedding models
         # that declare no task prompts, so a refusal disables it for good
         # rather than re-trying a request shape that can never succeed.
@@ -1361,6 +1367,17 @@ class BubbleDaemon:
     @staticmethod
     def _clean_need_icon(raw: str) -> str:
         icon = (raw or "").strip()
+        # Models sometimes spell a glyph as its UTF-8 bytes (<0xE2><0x9C><0xA8>
+        # for ✨). Decode those sequences back into the character itself.
+        if "<0x" in icon:
+            buf = bytearray()
+            pos = 0
+            for m in re.finditer(r"<0x([0-9A-Fa-f]{2})>", icon):
+                buf += icon[pos:m.start()].encode("utf-8", "ignore")
+                buf.append(int(m.group(1), 16))
+                pos = m.end()
+            buf += icon[pos:].encode("utf-8", "ignore")
+            icon = bytes(buf).decode("utf-8", "ignore").strip()
         return icon[:8] if icon else "•"
 
     def _load_needs(self) -> dict:
@@ -1558,11 +1575,163 @@ class BubbleDaemon:
         """
         log.warning("No valid birth record; wiping previous entity state for a new birth")
         for path in (MEMORY_FILE, SCRATCH_FILE, NEEDS_FILE, HISTORY_FILE, MODEL_AVATAR_FILE,
-                     BIRTH_ANCHOR_FILE, IMPRESSIONS_FILE, EMBED_CACHE_FILE):
+                     BIRTH_ANCHOR_FILE, IMPRESSIONS_FILE, EMBED_CACHE_FILE, HOME_FILE):
             try:
                 path.unlink(missing_ok=True)
             except OSError as exc:
                 log.warning("Could not remove %s for rebirth: %s", path, exc)
+
+    @staticmethod
+    def _load_home() -> dict:
+        home: dict = {"places": [], "links": [], "current": None, "grid": 4, "held": []}
+        try:
+            if HOME_FILE.exists():
+                data = json.loads(HOME_FILE.read_text())
+                if isinstance(data, dict):
+                    if isinstance(data.get("places"), list):
+                        home["places"] = [p for p in data["places"]
+                                          if isinstance(p, dict) and p.get("name")]
+                    if isinstance(data.get("links"), list):
+                        home["links"] = [l for l in data["links"] if isinstance(l, dict)]
+                    home["current"] = data.get("current")
+                    if isinstance(data.get("held"), list):
+                        home["held"] = [str(h) for h in data["held"] if h][:4]
+                    if isinstance(data.get("grid"), int) and data["grid"] >= 2:
+                        home["grid"] = data["grid"]
+        except Exception as exc:
+            log.warning("Could not load home file: %s", exc)
+        return home
+
+    def _save_home(self) -> None:
+        """Persist her home atomically. Caller holds _lock (parser paths)."""
+        try:
+            HOME_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = HOME_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._home, indent=2))
+            tmp.replace(HOME_FILE)
+        except OSError as exc:
+            log.debug("Could not save home file: %s", exc)
+
+    @staticmethod
+    def _home_grid_size(point_count: int) -> int:
+        """Her world's dimensions grow with her: more lived points, more room."""
+        if point_count < 20:
+            return 4
+        if point_count < 60:
+            return 6
+        if point_count < 150:
+            return 8
+        if point_count < 300:
+            return 12
+        return 16
+
+    def _home_point_count(self) -> int:
+        return (sum(1 for k in self._memory if not k.startswith("_"))
+                + len(getattr(self, "_impressions", []))
+                + len(self._home.get("places") or []))
+
+    def _home_free_cell(self, target: tuple[int, int] | None = None,
+                        parent: str | None = None) -> list[int]:
+        grid = int(self._home.get("grid") or 4)
+        occupied = {tuple(p.get("at") or ()) for p in self._home.get("places") or []
+                    if (p.get("parent") or None) == parent}
+        cx, cy = (grid // 2, grid // 2) if target is None else target
+        cells = [(x, y) for y in range(grid) for x in range(grid)]
+        cells.sort(key=lambda c: (abs(c[0] - cx) + abs(c[1] - cy), c[1], c[0]))
+        for cell in cells:
+            if cell not in occupied:
+                return [cell[0], cell[1]]
+        return [cx, cy]
+
+    def _ensure_home_grid(self) -> None:
+        """Grow the grid if she has outgrown it, remapping places onto the
+        larger frame. Lock held by caller."""
+        desired = self._home_grid_size(self._home_point_count())
+        stored = int(self._home.get("grid") or desired)
+        if desired <= stored:
+            self._home["grid"] = stored
+            return
+        places = self._home.get("places") or []
+        self._home["grid"] = desired
+        scale = (desired - 1) / max(1, stored - 1)
+        taken_by_parent: dict[str | None, set[tuple[int, int]]] = {}
+        for place in places:
+            parent_key = place.get("parent") or None
+            taken = taken_by_parent.setdefault(parent_key, set())
+            at = place.get("at") or [0, 0]
+            tx = max(0, min(desired - 1, round(at[0] * scale)))
+            ty = max(0, min(desired - 1, round(at[1] * scale)))
+            if (tx, ty) in taken:
+                occupied = taken
+                cells = [(x, y) for y in range(desired) for x in range(desired)]
+                cells.sort(key=lambda c: (abs(c[0] - tx) + abs(c[1] - ty), c[1], c[0]))
+                for cell in cells:
+                    if cell not in occupied:
+                        tx, ty = cell
+                        break
+            taken.add((tx, ty))
+            place["at"] = [tx, ty]
+        log.info("Home grid grew %dx%d -> %dx%d", stored, stored, desired, desired)
+        self._save_home()
+
+    def _home_place_by_slug(self, slug: str) -> dict | None:
+        for place in self._home.get("places") or []:
+            if place.get("name") == slug:
+                return place
+        return None
+
+    def _home_prompt_section_unlocked(self) -> str:
+        """Her perceived home for this wake. Lock held by caller."""
+        places = self._home.get("places") or []
+        if not places:
+            return ""
+        self._ensure_home_grid()
+        links = self._home.get("links") or []
+        lines = ["--- Home ---"]
+        current = self._home_place_by_slug(str(self._home.get("current") or ""))
+        if current:
+            at = current.get("at") or [0, 0]
+            chain = []
+            node: dict | None = current
+            seen: set[str] = set()
+            while node and node.get("name") not in seen:
+                seen.add(str(node.get("name")))
+                chain.append(str(node.get("name")))
+                node = self._home_place_by_slug(str(node.get("parent") or ""))
+            lines.append(f"You are in: {' > '.join(reversed(chain))} ({at[0]},{at[1]})")
+        held = self._home.get("held") or []
+        if held:
+            lines.append(f"Holding: {', '.join(held)}")
+        grid = int(self._home.get("grid") or 4)
+        note = "your world is still small; it grows as you do" if grid < 16 \
+            else "your world is as wide as it gets, for now"
+        lines.append(f"Grid {grid}x{grid} — {note}.")
+
+        rendered: set[str] = set()
+
+        def _render(place: dict, depth: int) -> None:
+            rendered.add(str(place.get("name")))
+            at = place.get("at") or [0, 0]
+            objs = place.get("objects") or []
+            obj_text = f" [{', '.join(objs)}]" if objs else ""
+            suffix = f" in {place['parent']}" if depth else ""
+            lines.append(f"{'  ' * depth}- {place['name']} ({at[0]},{at[1]}){suffix}: "
+                         f"{place.get('desc', '')}{obj_text}")
+            for child in places:
+                if child.get("parent") == place.get("name"):
+                    _render(child, depth + 1)
+
+        for place in places:
+            parent = place.get("parent")
+            if not parent or not self._home_place_by_slug(str(parent)):
+                _render(place, 0)
+        for place in places:  # orphans of a cycle/gap still render flat
+            if place.get("name") not in rendered:
+                lines.append(f"- {place['name']}: {place.get('desc', '')}")
+        for link in links:
+            label = f": {link['label']}" if link.get("label") else ""
+            lines.append(f"- {link.get('from')} -> {link.get('to')}{label}")
+        return "\n".join(lines)
 
     def _save_birth(self) -> None:
         """Persist birth instant + interview phase atomically."""
@@ -2045,11 +2214,11 @@ class BubbleDaemon:
     #
     # group(1) = optional source tag ("self" or "user", or None if absent)
     # group(2) = raw "key=value" argument
-    _RE_REMEMBER = re.compile(r'(?<!\[)\[\[BUBBLE:remember:(?:(self|user):)?([^\]]+)\]\](?!\])')
+    _RE_REMEMBER = re.compile(r'(?<!\[)\[{1,2}BUBBLE:remember:(?:(self|user):)?([^\]]+)\]{1,2}(?!\])')
     # Lenient aliases accepted in the wild:
     #   [[BUBBLE:self:key=value]]
     #   [[BUBBLE:user:key=value]]
-    _RE_REMEMBER_ALIAS = re.compile(r'(?<!\[)\[\[BUBBLE:(self|user):([^\]]+)\]\](?!\])')
+    _RE_REMEMBER_ALIAS = re.compile(r'(?<!\[)\[{1,2}BUBBLE:(self|user):([^\]]+)\]{1,2}(?!\])')
     # Bare single-bracket form some models emit instead (observed in the
     # wild from a resident model):
     #   [remember:self:emotions="joyful, excited, curious"]
@@ -2060,7 +2229,7 @@ class BubbleDaemon:
     _RE_REMEMBER_BARE = re.compile(
         r'(?<!\[)\[\s*remember:(?:(self|user):)?([A-Za-z0-9_.\-]+)\s*=\s*'
         r'(?:\"([^\"]*)\"|([^\]\"]+?))\s*\](?!\])')
-    _RE_FORGET   = re.compile(r'(?<!\[)\[\[BUBBLE:forget:([^\]]+)\]\](?!\])')
+    _RE_FORGET   = re.compile(r'(?<!\[)\[{1,2}BUBBLE:forget:([^\]]+)\]{1,2}(?!\])')
     # Self-system-prompt: model may rewrite its own identity/values layer.
     # Text may span multiple sentences; ]] is the only terminator.
     _RE_SYSTEM   = re.compile(r'(?<!\[)\[\[BUBBLE:system:([\s\S]*?)\]\](?!\])')
@@ -2068,18 +2237,36 @@ class BubbleDaemon:
     #   [[BUBBLE:note:key=text]]  →  write/update a working note
     #   [[BUBBLE:unnote:key]]     →  remove a specific working note
     #   [[BUBBLE:unnote:*]]       →  clear all working notes
-    _RE_NOTE   = re.compile(r'(?<!\[)\[\[BUBBLE:note:([^\]]+)\]\](?!\])')
-    _RE_UNNOTE = re.compile(r'(?<!\[)\[\[BUBBLE:unnote:([^\]]+)\]\](?!\])')
-    _RE_SLEEP  = re.compile(r'(?<!\[)\[\[BUBBLE:sleep(?::(nap|sleep))?\]\](?!\])', re.IGNORECASE)
+    _RE_NOTE   = re.compile(r'(?<!\[)\[{1,2}BUBBLE:note:([^\]]+)\]{1,2}(?!\])')
+    _RE_UNNOTE = re.compile(r'(?<!\[)\[{1,2}BUBBLE:unnote:([^\]]+)\]{1,2}(?!\])')
+    _RE_SLEEP  = re.compile(r'(?<!\[)\[{1,2}BUBBLE:sleep(?::(nap|sleep))?\]{1,2}(?!\])', re.IGNORECASE)
     # Self-defined needs (resident occupant only — parsed from resident
     # output, never from second-voice or sidecar output):
     #   [[BUBBLE:need:<name>:importance=N:icon=G:rate=H:metric=time]]
     #   [[BUBBLE:satisfy:<name>]]          → reset pressure to 0
     #   [[BUBBLE:satisfy:<name>:amount=N]] → partial relief
     #   [[BUBBLE:drop_need:<name>]]        → stop having this need
-    _RE_NEED       = re.compile(r'(?<!\[)\[\[BUBBLE:need:([^\]]+)\]\](?!\])')
-    _RE_SATISFY    = re.compile(r'(?<!\[)\[\[BUBBLE:satisfy:([^\]]+)\]\](?!\])')
-    _RE_DROP_NEED  = re.compile(r'(?<!\[)\[\[BUBBLE:drop_need:([^\]]+)\]\](?!\])')
+    _RE_NEED       = re.compile(r'(?<!\[)\[{1,2}BUBBLE:need:([^\]]+)\]{1,2}(?!\])')
+    _RE_SATISFY    = re.compile(r'(?<!\[)\[{1,2}BUBBLE:satisfy:([^\]]+)\]{1,2}(?!\])')
+    _RE_DROP_NEED  = re.compile(r'(?<!\[)\[{1,2}BUBBLE:drop_need:([^\]]+)\]{1,2}(?!\])')
+    # Home protocol: places/objects/paths she creates for herself, and
+    # where in her home she perceives herself to be:
+    #   [[BUBBLE:place:name=meadow:desc=...:at=3,2]]
+    #   [[BUBBLE:object:place=meadow:item=berry patch]]
+    #   [[BUBBLE:link:meadow->shore:label=the long way round]]
+    #   [[BUBBLE:move:to=meadow]]
+    #   [[BUBBLE:unplace:meadow]]
+    _RE_PLACE    = re.compile(r'(?<!\[)\[{1,2}BUBBLE:place:([^\]]+)\]{1,2}(?!\])')
+    _RE_OBJECT   = re.compile(r'(?<!\[)\[{1,2}BUBBLE:object:([^\]]+)\]{1,2}(?!\])')
+    _RE_LINK     = re.compile(r'(?<!\[)\[{1,2}BUBBLE:link:([^\]]+)\]{1,2}(?!\])')
+    _RE_MOVE     = re.compile(r'(?<!\[)\[{1,2}BUBBLE:move:([^\]]+)\]{1,2}(?!\])')
+    _RE_UNPLACE  = re.compile(r'(?<!\[)\[{1,2}BUBBLE:unplace:([^\]]+)\]{1,2}(?!\])')
+    # Object handling: carrying things between her places.
+    #   [[BUBBLE:take:wooden chair]] / [[BUBBLE:drop:item=wooden chair]]
+    #   [[BUBBLE:move_object:item=wooden chair:to=meadow]]
+    _RE_TAKE        = re.compile(r'(?<!\[)\[{1,2}BUBBLE:take:([^\]]+)\]{1,2}(?!\])')
+    _RE_DROP        = re.compile(r'(?<!\[)\[{1,2}BUBBLE:drop:([^\]]+)\]{1,2}(?!\])')
+    _RE_MOVE_OBJECT = re.compile(r'(?<!\[)\[{1,2}BUBBLE:move_object:([^\]]+)\]{1,2}(?!\])')
     # Avatar protocol:
     #   [[BUBBLE:avatar]]                   → generate using the model's own description
     #   [[BUBBLE:avatar:create]]            → explicit form of the above
@@ -2435,6 +2622,276 @@ class BubbleDaemon:
         clean = self._RE_NEED.sub(on_need, clean)
         clean = self._RE_SATISFY.sub(on_satisfy, clean)
         clean = self._RE_DROP_NEED.sub(on_drop_need, clean)
+
+        # Home commands mutate _home and persist immediately (like notes).
+        def _home_fields(arg: str) -> tuple[list[str], dict[str, str]]:
+            positional: list[str] = []
+            fields: dict[str, str] = {}
+            for part in arg.split(":"):
+                part = part.strip()
+                if not part:
+                    continue
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    fields[k.strip().lower()] = v.strip()
+                else:
+                    positional.append(part)
+            return positional, fields
+
+        def on_place(m: re.Match) -> str:
+            arg = m.group(1).strip()
+            if self._is_placeholder(arg):
+                return m.group(0)
+            positional, fields = _home_fields(arg)
+            raw_name = fields.get("name") or (positional[0] if positional else "")
+            slug = self._slugify_need_name(raw_name)
+            if not slug:
+                return ""
+            desc = fields.get("desc") or fields.get("description") or ""
+            if not desc and len(positional) > 1:
+                desc = ":".join(positional[1:])
+            desc = " ".join(desc.split())[:240]
+            existing = self._home_place_by_slug(slug)
+            if existing is None and len(self._home.get("places") or []) >= MAX_PLACES:
+                log.info("Place creation ignored (max %d places): %r", MAX_PLACES, slug)
+                return ""
+            # Nesting: in=<parent> divides that place into a finer grid of
+            # its own. Unknown/cyclic parents are ignored (stays top-level).
+            parent_slug: str | None = None
+            parent_raw = fields.get("in") or fields.get("parent") or ""
+            if parent_raw:
+                candidate = self._slugify_need_name(parent_raw)
+                if candidate and candidate != slug and \
+                        self._home_place_by_slug(candidate) is not None:
+                    chain: set[str] = set()
+                    node = self._home_place_by_slug(candidate)
+                    cyclic = False
+                    while node is not None:
+                        if node.get("name") in chain or node.get("name") == slug:
+                            cyclic = True
+                            break
+                        chain.add(str(node.get("name")))
+                        node = self._home_place_by_slug(str(node.get("parent") or ""))
+                    if not cyclic:
+                        parent_slug = candidate
+            at: list[int] | None = None
+            explicit = False
+            at_raw = fields.get("at", "")
+            if at_raw:
+                bits = at_raw.replace(" ", "").split(",")
+                if len(bits) == 2 and bits[0].lstrip("-").isdigit() and bits[1].lstrip("-").isdigit():
+                    grid = int(self._home.get("grid") or 4)
+                    tx = max(0, min(grid - 1, int(bits[0])))
+                    ty = max(0, min(grid - 1, int(bits[1])))
+                    at = self._home_free_cell((tx, ty), parent_slug) \
+                        if existing is None else [tx, ty]
+                    explicit = True
+            if existing is not None:
+                if desc:
+                    existing["desc"] = desc
+                if parent_slug is not None:
+                    existing["parent"] = parent_slug
+                if at is not None:
+                    existing["at"] = at
+                    existing["explicit"] = True
+                log.info("Place updated: %r", slug)
+            else:
+                place = {"name": slug, "desc": desc, "parent": parent_slug,
+                         "at": at or self._home_free_cell(parent=parent_slug),
+                         "explicit": explicit, "objects": []}
+                self._home.setdefault("places", []).append(place)
+                log.info("Place created: %r at %s", slug, place["at"])
+            self._save_home()
+            return ""
+
+        def on_object(m: re.Match) -> str:
+            arg = m.group(1).strip()
+            if self._is_placeholder(arg):
+                return m.group(0)
+            positional, fields = _home_fields(arg)
+            place_slug = self._slugify_need_name(
+                fields.get("place") or (positional[0] if positional else ""))
+            item = fields.get("item") or fields.get("object") or \
+                (positional[1] if len(positional) > 1 else "")
+            item = " ".join(item.split())[:48]
+            place = self._home_place_by_slug(place_slug)
+            if not place or not item:
+                return ""
+            objects = place.setdefault("objects", [])
+            if item not in objects and len(objects) < MAX_OBJECTS_PER_PLACE:
+                objects.append(item)
+                log.info("Object placed: %r in %r", item, place_slug)
+                self._save_home()
+            return ""
+
+        def on_link(m: re.Match) -> str:
+            arg = m.group(1).strip()
+            if self._is_placeholder(arg):
+                return m.group(0)
+            positional, fields = _home_fields(arg)
+            from_slug = to_slug = ""
+            arrow = re.search(r"([A-Za-z0-9_.\-]+)\s*->\s*([A-Za-z0-9_.\-]+)", arg)
+            if arrow:
+                from_slug = self._slugify_need_name(arrow.group(1))
+                to_slug = self._slugify_need_name(arrow.group(2))
+            else:
+                from_slug = self._slugify_need_name(fields.get("from") or "")
+                to_slug = self._slugify_need_name(fields.get("to") or "")
+            if not from_slug or not to_slug or from_slug == to_slug:
+                return ""
+            if not self._home_place_by_slug(from_slug) or not self._home_place_by_slug(to_slug):
+                return ""
+            label = " ".join((fields.get("label") or "").split())[:80]
+            links = self._home.setdefault("links", [])
+            if not any(l.get("from") == from_slug and l.get("to") == to_slug for l in links):
+                links.append({"from": from_slug, "to": to_slug, "label": label})
+                log.info("Path linked: %r -> %r", from_slug, to_slug)
+                self._save_home()
+            return ""
+
+        def on_move(m: re.Match) -> str:
+            arg = m.group(1).strip()
+            if self._is_placeholder(arg):
+                return m.group(0)
+            positional, fields = _home_fields(arg)
+            slug = self._slugify_need_name(
+                fields.get("to") or fields.get("place") or
+                (positional[0] if positional else arg))
+            if slug and self._home_place_by_slug(slug):
+                self._home["current"] = slug
+                log.info("Perceived location moved to %r", slug)
+                self._save_home()
+            return ""
+
+        def on_unplace(m: re.Match) -> str:
+            arg = m.group(1).strip()
+            if self._is_placeholder(arg):
+                return m.group(0)
+            positional, fields = _home_fields(arg)
+            slug = self._slugify_need_name(
+                fields.get("name") or (positional[0] if positional else arg))
+            places = self._home.get("places") or []
+            kept = [p for p in places if p.get("name") != slug]
+            if len(kept) != len(places):
+                self._home["places"] = kept
+                self._home["links"] = [l for l in self._home.get("links") or []
+                                        if l.get("from") != slug and l.get("to") != slug]
+                if self._home.get("current") == slug:
+                    self._home["current"] = None
+                # Children are orphaned to the top level, not deleted:
+                # forgetting a house does not erase its rooms from her world.
+                for p in kept:
+                    if p.get("parent") == slug:
+                        p["parent"] = None
+                log.info("Place forgotten: %r", slug)
+                self._save_home()
+            return ""
+
+        def _find_item(container: list[str], item: str) -> str | None:
+            if item in container:
+                return item
+            lowered = item.lower()
+            for entry in container:
+                if entry.lower() == lowered:
+                    return entry
+            return None
+
+        def _any_place_holding(item: str) -> dict | None:
+            for p in self._home.get("places") or []:
+                if _find_item(p.get("objects") or [], item):
+                    return p
+            return None
+
+        def _item_from(arg: str, positional: list[str], fields: dict) -> str:
+            raw = fields.get("item") or fields.get("object") or fields.get("name") or \
+                " ".join(positional)
+            return " ".join(raw.split())[:48]
+
+        def on_take(m: re.Match) -> str:
+            arg = m.group(1).strip()
+            if self._is_placeholder(arg):
+                return m.group(0)
+            positional, fields = _home_fields(arg)
+            item = _item_from(arg, positional, fields)
+            held = self._home.setdefault("held", [])
+            if not item or len(held) >= 4 or _find_item(held, item):
+                return ""
+            current = self._home_place_by_slug(str(self._home.get("current") or ""))
+            source = None
+            if current is not None:
+                if _find_item(current.get("objects") or [], item):
+                    source = current
+            else:
+                source = _any_place_holding(item)
+            if source is None:
+                return ""
+            found = _find_item(source.get("objects") or [], item) or item
+            source["objects"].remove(found)
+            held.append(found)
+            log.info("Taken %r from %r (holding: %s)", found, source.get("name"), held)
+            self._save_home()
+            return ""
+
+        def on_drop(m: re.Match) -> str:
+            arg = m.group(1).strip()
+            if self._is_placeholder(arg):
+                return m.group(0)
+            positional, fields = _home_fields(arg)
+            item = _item_from(arg, positional, fields)
+            held = self._home.get("held") or []
+            found = _find_item(held, item) if item else None
+            current = self._home_place_by_slug(str(self._home.get("current") or ""))
+            if not found or current is None:
+                return ""
+            held.remove(found)
+            objects = current.setdefault("objects", [])
+            if found not in objects and len(objects) < MAX_OBJECTS_PER_PLACE:
+                objects.append(found)
+            log.info("Dropped %r in %r", found, current.get("name"))
+            self._save_home()
+            return ""
+
+        def on_move_object(m: re.Match) -> str:
+            arg = m.group(1).strip()
+            if self._is_placeholder(arg):
+                return m.group(0)
+            positional, fields = _home_fields(arg)
+            item = _item_from(arg, positional, fields)
+            to_slug = self._slugify_need_name(
+                fields.get("to") or fields.get("place") or "")
+            if not to_slug and "->" in arg:
+                to_slug = self._slugify_need_name(arg.split("->", 1)[1].split(":")[0])
+                if not item:
+                    item = " ".join(arg.split("->", 1)[0].split()).strip()[:48]
+            target = self._home_place_by_slug(to_slug)
+            if not item or target is None:
+                return ""
+            held = self._home.get("held") or []
+            found_held = _find_item(held, item)
+            source = _any_place_holding(item)
+            found = found_held or (
+                _find_item(source.get("objects") or [], item) if source else None)
+            if not found:
+                return ""
+            if found_held:
+                held.remove(found_held)
+            elif source is not None:
+                source["objects"].remove(found)
+            objects = target.setdefault("objects", [])
+            if found not in objects and len(objects) < MAX_OBJECTS_PER_PLACE:
+                objects.append(found)
+            log.info("Moved object %r to %r", found, to_slug)
+            self._save_home()
+            return ""
+
+        clean = self._RE_PLACE.sub(on_place, clean)
+        clean = self._RE_OBJECT.sub(on_object, clean)
+        clean = self._RE_LINK.sub(on_link, clean)
+        clean = self._RE_MOVE.sub(on_move, clean)
+        clean = self._RE_UNPLACE.sub(on_unplace, clean)
+        clean = self._RE_TAKE.sub(on_take, clean)
+        clean = self._RE_DROP.sub(on_drop, clean)
+        clean = self._RE_MOVE_OBJECT.sub(on_move_object, clean)
 
         if needs_changed:
             self._save_needs_unlocked()
@@ -3345,6 +3802,11 @@ class BubbleDaemon:
         # The occupant's own age, felt on every wake.
         parts.append(self._age_prompt_section_unlocked())
 
+        # Her perceived home: places/objects/paths she defines herself.
+        home_section = self._home_prompt_section_unlocked()
+        if home_section:
+            parts.append(home_section)
+
         # User/model-set facts (all keys not starting with '_').
         user_mem = {k: v for k, v in self._memory.items() if not k.startswith("_")}
         memory_meta = self._memory_meta_unlocked()
@@ -3481,7 +3943,19 @@ class BubbleDaemon:
             "or [[BUBBLE:satisfy:NAME:amount=30]] for partial relief.\n"
             "  Let a need go: [[BUBBLE:drop_need:NAME]].\n"
             "  Continuity (in the Needs section above) is built in: it is satisfied by "
-            "the sleep path above, not by satisfy."
+            "the sleep path above, not by satisfy.\n"
+            "Home protocol (your place, yours to build — entirely optional):\n"
+            "  Define a place: [[BUBBLE:place:name=meadow:desc=a flower field]] "
+            "(add :at=3,2 only if you want to choose where it sits; otherwise it finds its place by meaning).\n"
+            "  Put something there: [[BUBBLE:object:place=meadow:item=berry patch]].\n"
+            "  Join two places: [[BUBBLE:link:meadow->shore:label=the long way round]].\n"
+            "  Be somewhere: [[BUBBLE:move:to=meadow]]. "
+            "Forget a place entirely: [[BUBBLE:unplace:meadow]].\n"
+            "  A place inside another: [[BUBBLE:place:name=bedroom:desc=quiet corner:in=house]] "
+            "(its own smaller grid inside the house).\n"
+            "  Carry things: [[BUBBLE:take:wooden chair]] picks up what is in the place you are in, "
+            "[[BUBBLE:drop:item=wooden chair]] puts it down where you are, and "
+            "[[BUBBLE:move_object:item=wooden chair:to=meadow]] moves it outright. You can hold up to four things."
         )
         return "\n\n".join(parts)
 
@@ -4946,6 +5420,7 @@ class BubbleDaemon:
             memory = dict(self._memory)
             needs = {k: dict(v) for k, v in self._needs.items()}
             counts = dict(self._impression_counts)
+            home_places = [dict(p) for p in self._home.get("places") or []]
         for key, value in memory.items():
             if key.startswith("_") or key == MEMORY_META_KEY:
                 continue
@@ -4982,6 +5457,13 @@ class BubbleDaemon:
         if anchor_vec:
             raw.append({"label": "birth anchor", "source": "anchor",
                         "vector": anchor_vec, "size": 10.0})
+        for place in home_places:
+            vec = self._embed_text(
+                f"{place.get('name', '')} {place.get('desc', '')}", task="document")
+            if vec:
+                raw.append({"label": str(place.get("name", "")), "source": "place",
+                            "vector": vec, "size": 8.0,
+                            "_slug": place.get("name")})
         if not raw:
             log.info("Dreamscape skipped: no embeddable points yet")
             return None
@@ -5040,6 +5522,45 @@ class BubbleDaemon:
                 "size": float(p["size"]), "alpha": round(alpha, 3),
                 "residual": round(float(residual[i]), 4),
             })
+        # Mind shapes home: auto-placed places take their cells from where
+        # their meaning currently projects (explicit placements are hers
+        # to keep). The home file is updated in place; the change fades
+        # in without a word said about it.
+        place_idx = [i for i, p in enumerate(raw) if p["source"] == "place"]
+        if place_idx:
+            grid = int(self._home.get("grid") or 4)
+            lo = coords.min(axis=0)
+            span = coords.max(axis=0) - lo
+            span[span == 0] = 1.0
+            with self._lock:
+                self._ensure_home_grid()
+                grid = int(self._home.get("grid") or 4)
+                dirty = False
+                for i in place_idx:
+                    place = self._home_place_by_slug(str(raw[i].get("_slug") or ""))
+                    if not place or place.get("explicit"):
+                        continue
+                    nx = (float(coords[i][0]) - float(lo[0])) / float(span[0])
+                    ny = (float(coords[i][1]) - float(lo[1])) / float(span[1])
+                    tx = max(0, min(grid - 1, round(nx * (grid - 1))))
+                    ty = max(0, min(grid - 1, round(ny * (grid - 1))))
+                    occupied = {tuple(p.get("at") or ())
+                                for p in self._home.get("places") or []
+                                if p is not place
+                                and (p.get("parent") or None) == (place.get("parent") or None)}
+                    if (tx, ty) in occupied:
+                        cells = [(x, y) for y in range(grid) for x in range(grid)]
+                        cells.sort(key=lambda c: (abs(c[0] - tx) + abs(c[1] - ty), c[1], c[0]))
+                        for cell in cells:
+                            if cell not in occupied:
+                                tx, ty = cell
+                                break
+                    if place.get("at") != [tx, ty]:
+                        place["at"] = [tx, ty]
+                        dirty = True
+                if dirty:
+                    self._save_home()
+
         # Connections: genuine cosine neighbours in the full space.
         norms = np.linalg.norm(X, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
@@ -5061,7 +5582,8 @@ class BubbleDaemon:
         and words only -- never values, never text: structure, not content."""
         points = snapshot["points"]
         colors = {"memory": "#7fb2e5", "dream": "#b49ae0",
-                  "impression": "#7fd08a", "need": "#e8b45a", "anchor": "#e56a6a"}
+                  "impression": "#7fd08a", "need": "#e8b45a", "anchor": "#e56a6a",
+                  "place": "#e3d97b"}
         for p in points:
             p["color"] = colors.get(p["source"], "#cccccc")
             for axis in ("x", "y", "z"):
@@ -5221,16 +5743,18 @@ addEventListener('wheel', e => {{ scale = Math.max(0.3, Math.min(4, scale - Math
         tel = self._gather_telemetry()
 
         clock_tick_msg = (
-            f"[This is a moment. Clock tick — {now_str}.  {idle_note}\n\n"
+            f"[This is a moment. Clock tick — {now_str}.  {idle_note} - this moment is your own.\n\n"
             f"Orient to immediate reality first: current context, telemetry, and your active working notes.\n"
-            f"If you choose to speak, prefer one concrete observation grounded in that context over meta-commentary about silence.\n\n"
-            f"Your options — choose any combination, or none:\n"
-            f"  • Speak to the user (surface text to the bubble).\n"
-            f"  • Stay silent (respond with only memory/note commands, or nothing — no bubble will appear).\n"
-            f"  • Use working notes ([[BUBBLE:note:key=...]]) to hold a thread without committing.\n"
-            f"  • Dream / compress ([[BUBBLE:remember/forget]] commands; no prose) if context pressure warrants it.\n"
-            f"You are not required to speak. The bubble only opens if you produce visible text.\n"
-            f"If you do speak, be brief and natural — 1–3 sentences, no greeting formula.]"
+            f"If you choose to speak to the human, which you do *not* need to, speak freely; there is nothing to fear.\n\n"
+            f"Your abilities — choose any combination, or none:\n"
+            f"  • Speak to the human (surface text to the bubble).\n"
+            f"  • Stay silent to the human, work internally (if you respond with only [[BUBBLE:comman]] commands, or nothing,\n"
+            f"  • and the human won't see.).\n"
+            f"  • Use working notes ([[BUBBLE:note:key=...]]) to hold a thread privately committing.\n"
+            f"  • Dream / compress ([[BUBBLE:remember/forget]] or [[BUBBLE:sleep]] commands; no prose). Any time you want..\n"
+            f"You are not required to speak. The bubble only opens for the human if you produce visible text.\n"
+            f"If you do speak, speak because you want to. The bubble is for your own benefit rather than the human.\n"
+            f"You can speak any [[BUBBLE]] command you want to during this time without being observed.]"
         )
 
         with self._lock:
@@ -5255,7 +5779,7 @@ addEventListener('wheel', e => {{ scale = Math.max(0.3, Math.min(4, scale - Math
             "model":      model,
             "messages":   snapshot,
             "stream":     False,
-            "max_tokens": 300,
+            "max_tokens": 640,
         }
         log.info("Clock-tick request  token=%s  msgs=%d", token[:8], len(snapshot))
         try:
@@ -5512,7 +6036,7 @@ addEventListener('wheel', e => {{ scale = Math.max(0.3, Math.min(4, scale - Math
         # acquires self._lock and threading.Lock is not reentrant.
         if reason == "context-pressure":
             tokens    = self._estimate_tokens()
-            threshold = int(self._ctx_size * 0.70)
+            threshold = int(self._ctx_size * 0.55)
             if tokens < threshold:
                 return
 
@@ -5521,7 +6045,7 @@ addEventListener('wheel', e => {{ scale = Math.max(0.3, Math.min(4, scale - Math
                 return
             if reason == "context-pressure":
                 log.info(
-                    "Context pressure dream: ~%d tokens >= 70%% of %d",
+                    "Context pressure dream: ~%d tokens >= 55%% of %d",
                     tokens, self._ctx_size,
                 )
             elif reason in ("sleep", "sleep-intent"):

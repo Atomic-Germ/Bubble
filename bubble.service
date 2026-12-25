@@ -1,0 +1,24 @@
+[Unit]
+Description=Bubble AI Chat Daemon
+Documentation=file://%h/.local/lib/bubble/README.md
+Requires=bubble-oflm.service
+After=bubble-oflm.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/bubble/bubble-daemon.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Forward overrides if set system-wide
+# PassEnvironment=OFLM_SERVE_PORT BUBBLE_MODEL
+# Optional semantic recall via /v1/embeddings (off|auto|on)
+PassEnvironment=BUBBLE_EMBEDDINGS_ENABLED BUBBLE_EMBED_MODEL BUBBLE_EMBED_MAX_RECALL BUBBLE_EMBED_TIMEOUT
+PassEnvironment=BUBBLE_SECOND_VOICE BUBBLE_DREAMSCAPE BUBBLE_MEMORY_BACKUP_LIMIT BUBBLE_CTX BUBBLE_DREAM_IMAGES
+PassEnvironment=BUBBLE_IMAGE_MODEL BUBBLE_IMAGES_ENABLED BUBBLE_IMAGES_PORT BUBBLE_EMBED_MAX_CHARS
+PassEnvironment=BUBBLE_EMBED_MAX_RECALL BUBBLE_MODEL BUBBLE_SECOND_VOICE_MODEL BUBBLE_SECOND_VOICE_PORT 
+
+[Install]
+WantedBy=graphical-session.target
